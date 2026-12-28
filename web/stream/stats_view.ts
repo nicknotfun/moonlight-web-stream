@@ -12,9 +12,13 @@ function ms(value: StatValue) {
     return number(value, " ms")
 }
 
+function count(value: StatValue) {
+    return number(value, "", 0)
+}
+
 // Only display named measurements. Raw RTC reports and peer addresses must
 // never reach the DOM. Buffer and decode overlap receive-to-decode time.
-export function statsView(data: StreamStatsData) {
+export function statsView(data: StreamStatsData, expanded = true) {
     const t = data.transport
     const rtc = data.transportName === "webrtc"
     const rtt = rtc ? t.networkRttMs : t.relayToClientRttMs
@@ -22,14 +26,13 @@ export function statsView(data: StreamStatsData) {
         ["Client ↔ relay RTT", ms(rtt)],
         ["Relay ↔ host RTT", ms(t.hostToRelayRttMs)]
     ]
-    const details: Row[] = []
     if (rtc) {
         if (t.hostProcessingMs != null) rows.push(["Host processing", ms(t.hostProcessingMs)])
         rows.push(
             ["Jitter", ms(t.networkJitterMs)],
             ["Buffer / decode", ms(t.jitterBufferDelayMs) + " / " + ms(t.decodeTimePerFrameMs)],
             ["Receive to decode", ms(t.totalProcessingDelayPerFrameMs)],
-            ["Loss / dropped frames", number(t.packetLossPercent, "%", 2) + " / " + number(t.framesDropped, "", 0)]
+            ["Loss / dropped frames", number(t.packetLossPercent, "%", 2) + " / " + count(t.framesDropped)]
         )
     }
 
@@ -49,18 +52,28 @@ export function statsView(data: StreamStatsData) {
         }
     }
 
-    details.push(
+    return {
+        title: rtc ? "WebRTC" : "WebSocket",
+        path: rtc ? String(t.icePath ?? "") : "TCP",
+        video: t.codec && t.resolution ? t.codec + " · " + t.resolution : String(t.codec || t.resolution || ""),
+        rate: number(t.currentFps, " fps", 0) + " · " + number(t.videoBitrateMbps, " Mbps"),
+        rows, details: expanded ? detailRows(data, rtc) : []
+    }
+}
+
+function detailRows(data: StreamStatsData, rtc: boolean) {
+    const t = data.transport
+    const details: Row[] = [
         ["Client RTT p95 · 30 s", ms(t.clientRttP95Ms)],
         ["Host RTT variance", ms(t.hostToRelayRttVarianceMs)],
         ["Audio", number(t.audioBitrateKbps, " kbps", 0)]
-    )
+    ]
     if (rtc) {
-        const count = (v: StatValue) => number(v, "", 0)
         details.push(
             ["Decoded / keyframes", count(t.framesDecoded) + " / " + count(t.keyFramesDecoded)],
             ["Freezes", count(t.freezeCount)],
             ["Packets in / lost", count(t.packetsReceived) + " / " + count(t.packetsLost)],
-            ["NACK / PLI / FIR", [t.nackCount, t.pliCount, t.firCount].map(count).join(" / ")],
+            ["NACK / PLI / FIR", count(t.nackCount) + " / " + count(t.pliCount) + " / " + count(t.firCount)],
             ["FEC received", count(t.fecPacketsReceived)]
         )
     }
@@ -69,36 +82,66 @@ export function statsView(data: StreamStatsData) {
     if (data.videoPipeline) details.push(["Renderer", data.videoPipeline])
     if (data.audioPipeline) details.push(["Player", data.audioPipeline])
 
-    return {
-        title: rtc ? "WebRTC" : "WebSocket",
-        path: rtc ? String(t.icePath ?? "") : "TCP",
-        video: [t.codec, t.resolution].filter(Boolean).join(" · "),
-        rate: number(t.currentFps, " fps", 0) + " · " + number(t.videoBitrateMbps, " Mbps"),
-        rows, details
+    if (data.mouseCapture) details.push(["Mouse lock", data.mouseCapture])
+    if (rtc && t.relativeMovesPerSecond != null) {
+        details.push(
+            ["Moves / sends per s", count(t.relativeMovesPerSecond) + " / " + count(t.relativeSendsPerSecond)],
+            ["Move wait · avg / max", ms(t.moveWaitMeanMs) + " / " + ms(t.moveWaitMaxMs)]
+        )
     }
+    return details
+}
+
+type RenderedRow = { row: HTMLElement, label: Text, value: Text }
+const overlays = new WeakMap<HTMLElement, { data: StreamStatsData, rows: RenderedRow[] }>()
+
+function createRow(element: HTMLElement): RenderedRow {
+    const row = document.createElement("div")
+    const key = document.createElement("span")
+    const measurement = document.createElement("strong")
+    const label = document.createTextNode("")
+    const value = document.createTextNode("")
+    key.appendChild(label)
+    measurement.appendChild(value)
+    row.append(key, measurement)
+    element.appendChild(row)
+    return { row, label, value }
+}
+
+export function setStatsExpanded(element: HTMLElement, show: boolean) {
+    element.classList.toggle("stats-expanded", show)
+    const overlay = overlays.get(element)
+    if (overlay) renderStats(element, overlay.data)
 }
 
 export function renderStats(element: HTMLElement, data: StreamStatsData | null) {
-    element.hidden = !data
     if (!data) {
-        element.replaceChildren()
+        if (!element.hidden) element.hidden = true
+        if (overlays.delete(element)) element.replaceChildren()
         return
     }
-    const view = statsView(data)
-    const content = document.createDocumentFragment()
-    function addRow([label, value]: Row, className = "") {
-        const row = document.createElement("div")
-        row.className = className
-        const key = document.createElement("span")
-        key.textContent = label
-        const measurement = document.createElement("strong")
-        measurement.textContent = value
-        row.append(key, measurement)
-        content.appendChild(row)
+    let overlay = overlays.get(element)
+    if (!overlay) {
+        overlay = { data, rows: [] }
+        overlays.set(element, overlay)
     }
-    addRow([view.title, view.path], "stats-heading")
-    addRow([view.video, view.rate], "stats-video")
-    for (const row of view.rows) addRow(row)
-    for (const row of view.details) addRow(row, "stats-detail")
-    element.replaceChildren(content)
+    overlay.data = data
+    const view = statsView(data, element.classList.contains("stats-expanded"))
+    const rows = overlay.rows
+    let index = 0
+    // Optional metrics can appear or disappear. Reuse rows by position and
+    // update only changed text, including labels when the order shifts.
+    function updateRow(label: string, value: string, className = "") {
+        const cell = rows[index] ??= createRow(element)
+        if (cell.row.className !== className) cell.row.className = className
+        if (cell.label.data !== label) cell.label.data = label
+        if (cell.value.data !== value) cell.value.data = value
+        index++
+    }
+    updateRow(view.title, view.path, "stats-heading")
+    updateRow(view.video, view.rate, "stats-video")
+    for (const [label, value] of view.rows) updateRow(label, value)
+    for (const [label, value] of view.details) updateRow(label, value, "stats-detail")
+    while (rows.length > index) rows.pop()!.row.remove()
+    if (element.hidden) element.hidden = false
 }

@@ -33,13 +33,29 @@ export class AudioMediaStreamTrackGeneratorPipe implements SampleAudioPlayer {
     }
 
     private isFirstSample = true
+    private closed = false
     submitSample(sample: AudioData): void {
+        if (this.closed) {
+            sample.close()
+            return
+        }
         if (this.isFirstSample) {
             this.isFirstSample = false
 
             this.base.setTrack(this.trackGenerator)
         }
-        this.writer.write(sample)
+        // The generator takes ownership on success. Release rejected samples.
+        void this.writer.write(sample).catch(() => sample.close())
+    }
+
+    cleanup() {
+        if (this.closed) return
+        this.closed = true
+        void this.writer.abort().catch(() => {})
+        this.trackGenerator.stop()
+        if ("cleanup" in this.base && typeof this.base.cleanup === "function") {
+            this.base.cleanup()
+        }
     }
 
     getBase(): Pipe | null {

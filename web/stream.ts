@@ -13,9 +13,11 @@ import "./polyfill/index"
 import { KeyboardModeChangeEvent, likelyHasNativeOnScreenKeyboard, ScreenKeyboard, ScreenKeyboardListener, TextEvent } from "./keyboard"
 import { InfoEvent, Stream, StreamCapabilities } from "./stream/index"
 import { defaultStreamInputConfig, MouseMode, ScreenKeyboardSetVisibleEvent, StreamInputConfig } from "./stream/input"
+import { capturePointer, CaptureResult, loadPointerPreferences, savePointerPreferences } from "./stream/pointer"
+import { PointerControls } from "./stream/pointer_controls"
 import { emptyKeyModifiers } from "./stream/keyboard"
 import { LogMessageType } from "./stream/log"
-import { renderStats } from "./stream/stats_view"
+import { renderStats, setStatsExpanded } from "./stream/stats_view"
 import statsStyle from "./styles/stats.css"
 import "./styles/index"
 import { LogLevel, uniffiInitAsync, Logger as UniffiLogger, setLogger as uniffiSetLogger } from "./uniffi/entry"
@@ -173,6 +175,13 @@ class ViewerApp implements Component {
 
     private inputConfig: StreamInputConfig = defaultStreamInputConfig()
     private previousMouseMode: MouseMode
+    private capture: CaptureResult | null = null
+    private capturePending = false
+    private reopenControls = false
+    private streamEnded = false
+    private rawEvents = false
+    private readonly feedback = document.createElement("div")
+    private feedbackTimeout?: number
 
     private autoEnterFullscreenOnStart: boolean = false
     private pendingAutoFullscreenPrompt: boolean = false
@@ -199,6 +208,7 @@ class ViewerApp implements Component {
             },
         }
         Object.assign(this.inputConfig, {
+            pointer: loadPointerPreferences(),
             mouseMode: settings.mouseMode,
             mouseScrollMode: settings.mouseScrollMode,
             touchMode: settings.touchMode,
@@ -217,6 +227,10 @@ class ViewerApp implements Component {
         this.localTouchCursorDiv.hidden = true
         this.localTouchCursorDiv.classList.add("local-touch-cursor")
 
+        this.feedback.className = "pointer-feedback"
+        this.feedback.hidden = true
+        this.feedback.setAttribute("role", "status")
+        this.div.appendChild(this.feedback)
         this.div.appendChild(this.statsDiv)
         this.div.appendChild(this.localTouchCursorDiv)
 
@@ -240,24 +254,42 @@ class ViewerApp implements Component {
         this.toggleFullscreenWithKeybind = settings.toggleFullscreenWithKeybind
 
         this.stream = new Stream(this.api, hostId, appId, settings, [browserWidth, browserHeight], bootstrapRole.permissions)
-        this.stream.getStats().onUpdate = data => renderStats(this.statsDiv, data)
+        this.stream.getInput().setConfig(this.inputConfig)
+        this.stream.getStats().onUpdate = data => {
+            if (data && this.capture) {
+                data.mouseCapture = I.pointer[this.capture] + " · " + this.inputConfig.pointer.sensitivity.toFixed(2) + "×"
+            }
+            renderStats(this.statsDiv, data)
+        }
         this.startStream(settings)
 
         // Configure input
         this.addListeners(document)
         this.addListeners(document.getElementById("input") as HTMLDivElement)
 
-        window.addEventListener("blur", () => {
-            this.stream.getInput().raiseAllKeys()
-        })
+        // Capture releases first even if a drag ends over a modal or sidebar.
+        document.addEventListener("mouseup", this.onMouseButtonUp.bind(this), true)
+        const release = () => {
+            this.pendingAutoFullscreenMouseGesture = false
+            this.isTogglingFullscreenWithKeybind = "none"
+            this.stream.getInput().releaseInput()
+        }
+        window.addEventListener("blur", release)
+        window.addEventListener("pagehide", release)
         document.addEventListener("visibilitychange", () => {
-            if (document.visibilityState !== "visible") {
-                this.stream.getInput().raiseAllKeys()
-            }
+            if (document.visibilityState !== "visible") release()
         })
+        const resized = () => {
+            this.cachedRect = null
+            this.updateVideoOffset()
+        }
+        window.addEventListener("resize", resized)
+        window.visualViewport?.addEventListener("resize", resized)
+        window.visualViewport?.addEventListener("scroll", resized)
 
         // When the page gets destroyed
         window.addEventListener("beforeunload", async () => {
+            release()
             // Stop the current stream
             await this.stream.stop()
         })
@@ -280,7 +312,6 @@ class ViewerApp implements Component {
         element.addEventListener("paste", this.onPaste.bind(this))
 
         element.addEventListener("mousedown", this.onMouseButtonDown.bind(this), { passive: false })
-        element.addEventListener("mouseup", this.onMouseButtonUp.bind(this), { passive: false })
         element.addEventListener("mousemove", this.onMouseMove.bind(this), { passive: false })
         element.addEventListener("wheel", this.onMouseWheel.bind(this), { passive: false })
         element.addEventListener("contextmenu", this.onContextMenu.bind(this), { passive: false })
@@ -309,8 +340,8 @@ class ViewerApp implements Component {
         showModal(this.connectionInfoModal)
 
         // Start animation frame loop
-        this.onTouchUpdate()
-        this.onGamepadUpdate()
+        this.updateVideoOffset()
+        this.onFrame()
 
         this.stream.getInput().addScreenKeyboardVisibleEvent(this.onScreenKeyboardSetVisible.bind(this))
 
@@ -329,10 +360,15 @@ class ViewerApp implements Component {
 
             document.title = `Stream: ${appName}`
         } else if (data.type == "connectionComplete") {
+            this.cachedRect = null
+            this.sidebar.pointer.enablePacing(this.stream.getInput().canPacePointer())
             this.sidebar.onCapabilitiesChange(data.capabilities)
 
             this.armFullscreenOnNextInteraction()
         } else if (data.type == "streamEnded") {
+            this.streamEnded = true
+            this.stream.getInput().releaseInput()
+            void this.exitPointerLock()
             if (data.graceful) {
                 await showMessage(data.message ?? "The stream was gracefully closed!")
 
@@ -350,7 +386,7 @@ class ViewerApp implements Component {
     private focusInput() {
         if (this.stream.getInput().getCurrentPredictedTouchAction() != "screenKeyboard" && !this.screenKeyboard.isVisible()) {
             const inputElement = document.getElementById("input") as HTMLDivElement
-            inputElement.focus()
+            if (document.activeElement !== inputElement) inputElement.focus()
         }
     }
 
@@ -410,7 +446,7 @@ class ViewerApp implements Component {
     }
 
     showStatsDetails(show: boolean) {
-        this.statsDiv.classList.toggle("stats-expanded", show)
+        setStatsExpanded(this.statsDiv, show)
     }
 
     // Input
@@ -426,6 +462,20 @@ class ViewerApp implements Component {
 
     // Keyboard
     onKeyDown(event: KeyboardEvent) {
+        if (this.capture && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+            (event.code === "F7" || event.code === "F8" || event.code === "F9")) {
+            event.preventDefault()
+            event.stopPropagation()
+            if (event.repeat) return
+            if (event.code === "F8") {
+                this.reopenControls = true
+                void this.exitPointerLock()
+            } else {
+                const amount = this.sidebar.pointer.adjust(event.code === "F9")
+                this.showPointerFeedback(I.pointer.sensitivity + "  " + amount)
+            }
+            return
+        }
         this.onUserInteraction()
 
         if (event.shiftKey && event.ctrlKey && event.code == "KeyV") {
@@ -455,15 +505,16 @@ class ViewerApp implements Component {
             this.isTogglingFullscreenWithKeybind = "makingFullscreen";
 
             (async () => {
-                if (this.isFullscreen()) {
-                    await this.exitPointerLock()
-                    await this.exitFullscreen()
-                } else {
-                    await this.requestFullscreen()
-                    await this.requestPointerLock()
+                try {
+                    if (this.isFullscreen()) {
+                        await this.exitPointerLock()
+                        await this.exitFullscreen()
+                    } else {
+                        await this.requestFullscreen(true, true)
+                    }
+                } finally {
+                    this.isTogglingFullscreenWithKeybind = "none"
                 }
-
-                this.isTogglingFullscreenWithKeybind = "none"
             })()
         }
     }
@@ -500,12 +551,11 @@ class ViewerApp implements Component {
             return
         }
 
-        this.onUserInteraction()
-
-        event.preventDefault()
-        this.stream.getInput().onMouseUp(event)
-
-        event.stopPropagation()
+        // Leave sidebar and modal clicks alone unless the host saw the press.
+        if (this.stream.getInput().onMouseUp(event)) {
+            event.preventDefault()
+            event.stopPropagation()
+        }
     }
     onMouseMove(event: MouseEvent) {
         if (this.pendingAutoFullscreenMouseGesture) {
@@ -515,10 +565,24 @@ class ViewerApp implements Component {
         }
 
         event.preventDefault()
-        this.stream.getInput().onMouseMove(event, this.getStreamRect())
+        if (this.capture === "raw") {
+            if (!this.rawEvents) this.stream.getInput().onRawMove(event)
+        } else {
+            this.stream.getInput().onMouseMove(event, this.getStreamRect())
+        }
 
         event.stopPropagation()
     }
+    private readonly onRawUpdate = (event: Event) => {
+        const pointer = event as PointerEvent
+        if (pointer.pointerType !== "mouse" || this.pendingAutoFullscreenMouseGesture ||
+            (!pointer.movementX && !pointer.movementY)) return
+        // Only switch once the browser actually delivers movement. Ignore the
+        // corresponding frame-aligned mousemove events for the rest of this lock.
+        this.rawEvents = true
+        this.stream.getInput().onRawMove(pointer)
+    }
+
     onMouseWheel(event: WheelEvent) {
         event.preventDefault()
         this.stream.getInput().onMouseWheel(event)
@@ -577,13 +641,18 @@ class ViewerApp implements Component {
 
         event.stopPropagation()
     }
-    onTouchUpdate() {
-        window.requestAnimationFrame(this.onTouchUpdate.bind(this))
-
-        this.stream.getInput().onTouchUpdate(this.getStreamRect())
-        this.updateVideoOffset()
-        this.renderLocalTouchCursor()
+    private readonly onFrame = () => {
+        if (this.streamEnded) return
+        this.cachedRect = null
+        const input = this.stream.getInput()
+        if (input.hasActiveTouch()) input.onTouchUpdate(this.getStreamRect())
+        const cursor = input.getLocalCursorState()
+        if (cursor.visible) this.updateVideoOffset(cursor)
+        this.renderLocalTouchCursor(cursor)
+        input.onGamepadUpdate()
+        window.requestAnimationFrame(this.onFrame)
     }
+
     onTouchMove(event: TouchEvent) {
         if (this.pendingAutoFullscreenTouchGesture) {
             event.preventDefault()
@@ -607,14 +676,9 @@ class ViewerApp implements Component {
     onGamepadDisconnect(event: GamepadEvent) {
         this.stream.getInput().onGamepadDisconnect(event)
     }
-    onGamepadUpdate() {
-        window.requestAnimationFrame(this.onGamepadUpdate.bind(this))
-
-        this.stream.getInput().onGamepadUpdate()
-    }
 
     // Fullscreen
-    async requestFullscreen(showEscapeWarning: boolean = true) {
+    async requestFullscreen(showEscapeWarning: boolean = true, lockMouse = false) {
         const body = document.body
         if (body) {
             if (!("requestFullscreen" in body && typeof body.requestFullscreen == "function")) {
@@ -624,6 +688,8 @@ class ViewerApp implements Component {
             }
 
             this.focusInput()
+            // Fullscreen consumes transient activation. Start pointer lock first.
+            if (lockMouse || this.inputConfig.mouseMode === "relative") void this.requestPointerLock()
 
             if (!this.isFullscreen()) {
                 try {
@@ -645,10 +711,6 @@ class ViewerApp implements Component {
                 }
             } catch (e) {
                 console.warn("Keyboard lock failed, skipping notification.", e);
-            }
-
-            if (this.getStream()?.getInput().getConfig().mouseMode == "relative") {
-                await this.requestPointerLock()
             }
 
             try {
@@ -678,11 +740,11 @@ class ViewerApp implements Component {
     isFullscreen(): boolean {
         return "fullscreenElement" in document && !!document.fullscreenElement
     }
-    private async onFullscreenChange() {
+    private onFullscreenChange() {
+        this.cachedRect = null
         if (this.isFullscreen()) {
             this.fullscreenOnNextInteractionArmed = false
             this.pendingAutoFullscreenTouchGesture = false
-            this.pendingAutoFullscreenMouseGesture = false
             this.manualFullscreenExitRequested = false
         } else {
             const manualExit = this.manualFullscreenExitRequested
@@ -700,83 +762,91 @@ class ViewerApp implements Component {
     }
 
     // Pointer Lock
-    async requestPointerLock(errorIfNotFound: boolean = false) {
-        this.previousMouseMode = this.inputConfig.mouseMode
-
-        const inputElement = document.getElementById("input") as HTMLDivElement
-
-        if (inputElement && "requestPointerLock" in inputElement && typeof inputElement.requestPointerLock == "function") {
-            this.focusInput()
-
-            this.inputConfig.mouseMode = "relative"
-            this.setInputConfig(this.inputConfig)
-
-            setSidebarExtended(false)
-
-            const onLockError = () => {
-                document.removeEventListener("pointerlockerror", onLockError)
-
-                // Fallback: try to request pointer lock without options
-                inputElement.requestPointerLock()
-            }
-
-            document.addEventListener("pointerlockerror", onLockError, { once: true })
-
-            try {
-                let promise = inputElement.requestPointerLock({
-                    unadjustedMovement: true
-                })
-
-                if (promise) {
-                    await promise
-                } else {
-                    inputElement.requestPointerLock()
-                }
-            } catch (error) {
-                // Some platforms do not support unadjusted movement. If you
-                // would like PointerLock anyway, request again.
-                if (error instanceof Error && error.name == "NotSupportedError") {
-                    inputElement.requestPointerLock()
-                } else {
-                    throw error
-                }
-            } finally {
-                document.removeEventListener("pointerlockerror", onLockError)
-            }
-
-        } else if (errorIfNotFound) {
-            await showMessage(I.stream.pointerLockUnsupported)
-        }
+    private showPointerFeedback(message: string) {
+        window.clearTimeout(this.feedbackTimeout)
+        this.feedback.textContent = message
+        this.feedback.hidden = false
+        this.feedbackTimeout = window.setTimeout(() => { this.feedback.hidden = true }, 2800)
     }
+
+    async requestPointerLock(errorIfNotFound = false) {
+        const target = document.getElementById("input")
+        if (!target?.requestPointerLock) {
+            if (errorIfNotFound) await showMessage(I.stream.pointerLockUnsupported)
+            return
+        }
+        if (this.capturePending || document.pointerLockElement || this.streamEnded) return
+        this.focusInput()
+        this.capturePending = true
+        this.sidebar.pointer.setStatus("requesting")
+        const result = await capturePointer(target, this.inputConfig.pointer.capture)
+        this.capturePending = false
+        if (this.streamEnded) {
+            if (document.pointerLockElement === target) document.exitPointerLock()
+            return
+        }
+        if (result === "unavailable" || result === "denied" || document.pointerLockElement !== target) {
+            const status = this.sidebar.pointer.setStatus(result === "unavailable" ? result : "denied")
+            showNotification(status, "warn")
+            return
+        }
+
+        this.previousMouseMode = this.inputConfig.mouseMode
+        this.capture = result
+        this.setInputConfig({ ...this.inputConfig, mouseMode: "relative" })
+        this.stream.getInput().setRawPointer(result === "raw")
+        if (result === "raw" && "onpointerrawupdate" in window) {
+            document.addEventListener("pointerrawupdate", this.onRawUpdate, { passive: true })
+        }
+        setSidebarExtended(false)
+        this.checkFullyImmersed()
+        const text = this.sidebar.pointer.setStatus(result)
+        this.showPointerFeedback(text + " · " + this.inputConfig.pointer.sensitivity.toFixed(2) + "× · " + I.pointer.controls)
+    }
+
     async exitPointerLock() {
-        if ("exitPointerLock" in document && typeof document.exitPointerLock == "function") {
+        if (document.pointerLockElement === document.getElementById("input")) {
             document.exitPointerLock()
         }
     }
+
     private onPointerLockChange() {
+        if (document.pointerLockElement) {
+            // A legacy permission prompt can finish after a timeout.
+            if (!this.capture && !this.capturePending) void this.exitPointerLock()
+            return
+        }
+        if (!this.capture) return
+        document.removeEventListener("pointerrawupdate", this.onRawUpdate)
+        this.rawEvents = false
+        this.capture = null
+        this.stream.getInput().releaseInput()
+        this.stream.getInput().setRawPointer(false)
+        this.setInputConfig({ ...this.inputConfig, mouseMode: this.previousMouseMode })
+        this.feedback.hidden = true
+        this.sidebar.pointer.setStatus("released")
         this.checkFullyImmersed()
-
-        if (!document.pointerLockElement) {
-            this.inputConfig.mouseMode = this.previousMouseMode
-            this.setInputConfig(this.inputConfig)
+        if (this.reopenControls) {
+            this.reopenControls = false
+            setSidebarExtended(true)
+            this.sidebar.pointer.open()
         }
     }
 
-    // -- Fully immersed Fullscreen -> Fullscreen API + Pointer Lock
+    private immersed = false
     private checkFullyImmersed() {
-        if ("pointerLockElement" in document && document.pointerLockElement &&
-            "fullscreenElement" in document && document.fullscreenElement) {
-            // We're fully immersed -> remove sidebar
-            setSidebar(null)
-        } else {
-            setSidebar(this.sidebar)
-        }
+        const immersed = !!this.capture && this.isFullscreen()
+        if (immersed === this.immersed) return
+        this.immersed = immersed
+        setSidebar(immersed ? null : this.sidebar)
     }
 
-    private renderLocalTouchCursor() {
-        const localCursorState = this.stream.getInput().getLocalCursorState()
+    private cursorLeft = NaN
+    private cursorTop = NaN
+
+    private renderLocalTouchCursor(localCursorState = this.stream.getInput().getLocalCursorState()) {
         if (!localCursorState?.visible) {
-            this.localTouchCursorDiv.hidden = true
+            if (!this.localTouchCursorDiv.hidden) this.localTouchCursorDiv.hidden = true
             return
         }
 
@@ -786,9 +856,15 @@ class ViewerApp implements Component {
             return
         }
 
-        this.localTouchCursorDiv.hidden = false
-        this.localTouchCursorDiv.style.left = `${rect.left + localCursorState.x * rect.width}px`
-        this.localTouchCursorDiv.style.top = `${rect.top + localCursorState.y * rect.height}px`
+        if (this.localTouchCursorDiv.hidden) this.localTouchCursorDiv.hidden = false
+        const left = rect.left + localCursorState.x * rect.width
+        const top = rect.top + localCursorState.y * rect.height
+        if (left !== this.cursorLeft || top !== this.cursorTop) {
+            this.cursorLeft = left
+            this.cursorTop = top
+            this.localTouchCursorDiv.style.left = `${left}px`
+            this.localTouchCursorDiv.style.top = `${top}px`
+        }
     }
 
     // -- On Screen Keyboard + Local Touch Viewport
@@ -801,7 +877,7 @@ class ViewerApp implements Component {
         this.updateVideoOffset()
     }
 
-    private updateVideoOffset() {
+    private updateVideoOffset(cursor = this.stream.getInput().getLocalCursorState()) {
         const viewport = this.screenKeyboard.getVisibleViewport()
 
         if (!viewport) {
@@ -811,12 +887,10 @@ class ViewerApp implements Component {
         // get video offset
         const visibleTop = viewport.top
         const visibleBottom = visibleTop + viewport.height - this.keyboardHeight
-        const streamRect = this.getStreamRect()
-        const cursor = this.stream.getInput().getLocalCursorState()
 
         let offset = this.getVideoCenterOffset(visibleTop, visibleBottom)
         if (cursor.visible) {
-            offset = this.getVideoOffsetWithCursor(cursor.y, streamRect.height, offset, visibleTop, visibleBottom)
+            offset = this.getVideoOffsetWithCursor(cursor.y, this.getStreamRect().height, offset, visibleTop, visibleBottom)
         }
 
         this.setVideoPositionAndSize(offset, viewport.height)
@@ -857,11 +931,14 @@ class ViewerApp implements Component {
         return streamMiddle
     }
 
+    private lastVideoHeight = 0
     private setVideoPositionAndSize(offset: number, height: number) {
-        if (Math.abs(offset - this.streamVideoTopOffsetPx) < 1) {
+        if (Math.abs(offset - this.streamVideoTopOffsetPx) < 1 && height === this.lastVideoHeight) {
             return
         }
 
+        this.cachedRect = null
+        this.lastVideoHeight = height
         this.streamVideoTopOffsetPx = offset
 
         document.documentElement.style.setProperty(
@@ -887,10 +964,11 @@ class ViewerApp implements Component {
         parent.removeChild(this.screenKeyboard.getElement())
     }
 
+    private cachedRect: DOMRect | null = null
     getStreamRect(): DOMRect {
         // The bounding rect of the videoElement or canvasElement can be bigger than the actual video
         // -> We need to correct for this when sending positions, else positions are wrong
-        return this.stream.getVideoRenderer()?.getStreamRect() ?? new DOMRect()
+        return this.cachedRect ??= this.stream.getVideoRenderer()?.getStreamRect() ?? new DOMRect()
     }
     getStream(): Stream | null {
         return this.stream
@@ -1022,6 +1100,7 @@ class ViewerSidebar implements Component, Sidebar, ScreenKeyboardListener {
     private statsButton = document.createElement("button")
     private exitStreamButton = document.createElement("button")
 
+    readonly pointer: PointerControls
     private mouseMode: SelectComponent
     private touchMode: SelectComponent
 
@@ -1127,6 +1206,12 @@ class ViewerSidebar implements Component, Sidebar, ScreenKeyboardListener {
         })
         this.mouseMode.addChangeListener(this.onMouseModeChange.bind(this))
         this.mouseMode.mount(this.div)
+
+        this.pointer = new PointerControls(I.pointer, this.app.getInputConfig(), (pointer, mouseScrollMode) => {
+            this.app.setInputConfig({ ...this.app.getInputConfig(), pointer, mouseScrollMode })
+            savePointerPreferences(pointer)
+        })
+        this.div.appendChild(this.pointer.panel)
 
         // Select Touch Mode
         this.touchMode = new SelectComponent("touchMode", [

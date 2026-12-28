@@ -1,9 +1,9 @@
-import { ByteBuffer } from "../buffer"
 import { Logger } from "../log"
 import { Pipe, PipeInfo } from "../pipeline/index"
 import { addPipePassthrough, DataPipe } from "../pipeline/pipes"
 import { allVideoCodecs } from "../video"
 import { DataVideoRenderer, VideoRendererSetup } from "./index"
+import { readWebSocketFrame } from "./ws_frame"
 
 export class DepacketizeVideoPipe implements DataPipe {
     static readonly pipeName = "DepacketizeVideoPipe"
@@ -24,7 +24,6 @@ export class DepacketizeVideoPipe implements DataPipe {
     private base: DataVideoRenderer
 
     private lastTimestampMicroseconds = 0
-    private buffer = new ByteBuffer(5)
 
     constructor(base: DataVideoRenderer, logger?: Logger) {
         this.implementationName = `depacketize_video -> ${base.implementationName}`
@@ -34,28 +33,10 @@ export class DepacketizeVideoPipe implements DataPipe {
     }
 
     submitData(buffer: Uint8Array) {
-        this.buffer.reset()
-
-        this.buffer.putU8Array(buffer.slice(0, 5))
-
-        this.buffer.flip()
-
-        const frameType = this.buffer.getU8()
-        const timestamp = this.buffer.getU32()
-
-        // The u32 timestamp wraps (~71 min of microseconds) and resets on
-        // host reconnect; a negative delta makes EncodedVideoChunk throw
-        // (duration must fit unsigned long long). Clamp to zero in that case.
-        const duration = Math.max(0, timestamp - this.lastTimestampMicroseconds)
-        this.base.submitDecodeUnit({
-            type: frameType == 0 ? "delta" : "key",
-            data: buffer.slice(5),
-            durationMicroseconds: duration,
-            timestampMicroseconds: timestamp,
-        })
-        this.lastTimestampMicroseconds = timestamp
-
-        addPipePassthrough(this)
+        const unit = readWebSocketFrame(buffer, this.lastTimestampMicroseconds)
+        if (!unit) return
+        this.base.submitDecodeUnit(unit)
+        this.lastTimestampMicroseconds = unit.timestampMicroseconds
     }
 
     setup(setup: VideoRendererSetup) {

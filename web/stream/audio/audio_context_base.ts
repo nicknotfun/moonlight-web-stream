@@ -45,7 +45,14 @@ export abstract class AudioContextBasePipe implements NodeAudioPlayer {
         }
     }
     cleanup(): void {
-        this.audioContext?.close()
+        const context = this.audioContext
+        this.audioContext = null
+        if (context && context.state !== "closed") {
+            void context.close().catch(() => this.logger?.debug("Failed to close audio context"))
+        }
+        if (this.base && "cleanup" in this.base && typeof this.base.cleanup === "function") {
+            this.base.cleanup()
+        }
     }
 
     onUserInteraction(): void {

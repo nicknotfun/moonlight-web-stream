@@ -2,6 +2,23 @@
 
 The browser connects to the relay, which runs a Moonlight client connected to Sunshine. Each hop can contribute delay. Build this fork’s web files and server from the same commit. Upstream release downloads contain the upstream client and server.
 
+## Mouse control during a stream
+
+Open the sidebar, expand **Mouse tuning**, choose a capture option and click **Lock Mouse**. Start with 1.00× sensitivity and the 4 ms WebRTC interval. The current capture result appears briefly over the stream and remains in **Stats details** while locked. Releasing the lock restores the previous mouse mode.
+
+| Capture setting | What happens |
+| --- | --- |
+| Prefer raw (default) | Requests [unadjusted movement](https://developer.mozilla.org/en-US/docs/Web/API/Element/requestPointerLock). A browser that explicitly rejects this option gets one standard attempt. A denied permission ends the request. |
+| Raw only | Requires a successful option-aware request and an active lock on the stream. Legacy or unverified capture is released. |
+| Standard | Uses the normal browser movement and scales it to the stream resolution. The client OS may apply acceleration. |
+
+At 1.00×, raw capture forwards browser movement counts directly. It bypasses client acceleration and video-size scaling. The host OS and the game can still transform the input. Browser support varies by platform. A browser that ignores the option or returns no promise gets an **unverified** status. High-frequency [pointer updates](https://developer.mozilla.org/en-US/docs/Web/API/Element/pointerrawupdate_event) are used only during confirmed raw lock when the browser emits them. Otherwise the viewer uses mouse movement events.
+
+- **Shift+F7** decreases sensitivity by 0.05× and **Shift+F9** increases it by 0.05× while locked. The range is 0.10× to 3.00×. Both relative motion and point-and-drag preserve fractional movement.
+- **Shift+F8** releases the mouse and opens the controls. Adjust capture, sensitivity, Y inversion, wheel steps or WebRTC interval, then click **Lock Mouse** again. Escape also releases capture according to the browser's fullscreen rules.
+- The browser remembers capture, gain, inversion and interval for this origin. Wheel changes apply to this session. **Reset** restores pointer defaults and the wheel setting from stream startup.
+- A new WebRTC burst can leave immediately. The interval targets 1, 2, 4 or 8 ms between subsequent relative motion reports. Try 2 ms on a stable path if the 4 ms setting feels slow. Lower values can cost more CPU and bandwidth. Browser timers can run late. Movement is submitted before a click, but separate unordered channels can arrive out of order.
+
 ## Reading the overlay
 
 Open the stream sidebar and select **Stats**. Choose **Stats details** for the rolling latency percentile, counters, audio timing and playback components. Click **Stats** again to turn sampling off. A dash means the measurement is unavailable or warming up. An actual zero stays visible.
@@ -17,11 +34,22 @@ Open the stream sidebar and select **Stats**. Choose **Stats details** for the r
 | Receive to decode | Mean time from a frame’s first RTP packet arriving at the browser through decoding. It already includes buffering and decoding, as described in [the processing delay definition](https://developer.mozilla.org/en-US/docs/Web/API/RTCInboundRtpStreamStats/totalProcessingDelay). |
 | Loss / dropped frames | Video packet loss percentage during the sample interval, followed by the browser’s cumulative dropped frames for the current stream. A frame and a packet are different units. |
 | Client RTT p95 | The 95th percentile of client RTT readings during the last 30 seconds, shown after 20 samples. A browser may reuse its previous RTT for several samples. |
+| Mouse lock | Current lock result and relative sensitivity. This row appears while captured. |
+| Moves / sends per s | Relative movement reports entering the WebRTC sender and packets it submitted per second. Counts follow browser coalescing and sensitivity rounding. They do not measure the mouse hardware polling rate. |
+| Move wait · avg / max | Mean and peak time the oldest movement in each sent batch waited in the browser queue during this sample. Excludes network and video delay. Stale batches dropped under pressure do not contribute. |
 | Video and audio rates | Incoming payload rates. WebRTC shows received resolution and decoded FPS. WebSocket shows requested resolution and received video messages per second. |
 
 **RTTs + host + receive** adds the two round trips, reported host processing and browser receive-to-decode time. It is a partial estimate for an input traveling out and a frame coming back. Inputs, frames and network probes are sampled independently. Game simulation, rendering, relay scheduling, presentation and screen scanout can add more delay. Keep buffer and decode out of the sum because they overlap the receive measurement. When host processing is unavailable, the panel labels the smaller sum **RTTs + receive**. A network-only sum appears if only the two RTTs are available.
 
 For an input-to-screen measurement, record a physical input and its visible response together at a known frame rate. Count the camera frames between them, multiply by 1,000 and divide by the camera FPS. Repeat several times and compare the median with the overlay.
+
+## Performance and recovery
+
+Mouse stats are local counters and times. They store no movement coordinates or clicks. The overlay pauses in background tabs. WebRTC retains at most four unsent pointer batches for up to 30 ms. WebSocket uses a single 1 ms batching timer and sends the first movement of a burst immediately.
+
+WebRTC uses short, bounded queues for pending audio and video. At 60 fps the relay holds up to four pending video frames. After eviction it skips dependent frames until a keyframe. The in-flight frame, network buffers and keyframe recovery can add delay. WebSocket setup has a 30-second deadline and a stalled writer can end the stream. Client cleanup stops the microphone even if permission arrives after disconnection.
+
+To reproduce the local comparisons, run `npm test` for simulated WebRTC timing and overlay updates. After building the WebAssembly bindings, run `node --test --test-isolation=none tests/ws_input.bench.mjs` for WebSocket replay. Run `cargo test --locked --release compare_h264_packetization -- --ignored --nocapture` to compare H.264 packetization. Use a physical input and camera for end-to-end timing.
 
 ## Operational changes
 

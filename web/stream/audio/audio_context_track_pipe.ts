@@ -48,6 +48,13 @@ export class AudioContextTrackPipe extends AudioContextBasePipe {
         return result
     }
 
+    cleanup(): void {
+        for (const track of this.destination?.stream.getTracks() ?? []) track.stop()
+        this.destination = null
+        this.currentSource = null
+        super.cleanup()
+    }
+
     setSource(source: AudioNode): void {
         if (this.currentSource && this.destination) {
             this.currentSource.disconnect(this.destination)

@@ -11,6 +11,7 @@ import { buildPipeline, getPipe, getRootPipe, Pipe, Pipeline, pipelineInputType,
 import { StatValue } from "../stats"
 import { HostStats } from "./host_stats"
 import { IceCandidateQueue } from "./ice_queue"
+import { WebRtcPointer } from "./rtc_pointer"
 import { rendererCodec, WebRTCStats } from "./rtc_stats"
 import { TrackVideoRenderer } from "../video/index"
 import { generateControlPacketConfig, IControlStream, Transport, TransportConnectData, TransportOptions, TransportShutdown } from "./index"
@@ -147,6 +148,7 @@ export class WebRTCTransport implements Transport {
             })
         } else if (this.peer.connectionState == "failed" || this.peer.connectionState == "closed") {
             this.iceQueue.close()
+            this.controlStream.close()
             const shutdown = this.wasConnected ? "failed" : "failednoconnect"
 
             if (this.onclose) {
@@ -272,6 +274,7 @@ export class WebRTCTransport implements Transport {
 
     async close(): Promise<void> {
         this.iceQueue.close()
+        this.controlStream.close()
         this.peer.close()
         this.resetStats()
 
@@ -311,12 +314,13 @@ export class WebRTCTransport implements Transport {
         // An in-flight report must not seed a new sampling interval.
         this.stats = new WebRTCStats()
         this.hostStats.reset()
+        this.controlStream.resetPointerStats()
     }
 
     async getStats(): Promise<Record<string, StatValue>> {
         const stats = this.stats
         const host = this.hostStats.sample(this.peer)
-        return { ...host, ...stats.sample(await this.peer.getStats()) }
+        return { ...host, ...this.controlStream.samplePointerStats(), ...stats.sample(await this.peer.getStats()) }
     }
 }
 
@@ -334,13 +338,29 @@ class WebRtcControlStream implements IControlStream {
     private touch: RTCDataChannel
     private controller: RTCDataChannel
 
-    // Input Batching
-    private mouseState:
-        { x: number, y: number, referenceWidth: number, referenceHeight: number } |
-        { moveX: number, moveY: number }
-        = { moveX: 0, moveY: 0 }
-    private mouseScrollX = 0
-    private mouseScrollY = 0
+    private closed = false
+    private frame: number | null = null
+    private readonly pointer = new WebRtcPointer(packet => {
+        switch (packet.kind) {
+            case "relative":
+                return this.trySendOn(this.mouse, new ControlPacket.MouseMoveRelative({
+                    deltaX: packet.dx, deltaY: packet.dy
+                }))
+            case "absolute":
+                return this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseMoveAbsolute({
+                    ...packet.position, unused: 0
+                }))
+            case "horizontal":
+                return this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseHorizontalScroll({
+                    scrollAmount: packet.amount
+                }))
+            case "vertical":
+                return this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseScroll({
+                    scrollAmount1: packet.amount, scrollAmount2: packet.amount, zero: 0
+                }))
+        }
+    })
+    private readonly pointerWritable = () => this.pointer.writable()
 
     private remoteKeyStates: Set<number> = new Set()
     private currentPressedKeys: Set<number> = new Set()
@@ -369,6 +389,10 @@ class WebRtcControlStream implements IControlStream {
             maxPacketLifeTime: 30,
         })
         this.mouse.bufferedAmountLowThreshold = this.maxBufferedAmount(this.mouse)
+        for (const channel of [this.mouse, this.mouseAbsolute]) {
+            channel.addEventListener("open", this.pointerWritable)
+            channel.addEventListener("bufferedamountlow", this.pointerWritable)
+        }
 
         this.keysCompact = peer.createDataChannel("moonlight.control.keysCompact", {
             ordered: false,
@@ -411,6 +435,7 @@ class WebRtcControlStream implements IControlStream {
     }
 
     setChannel(channel: RTCDataChannel | null, config?: ControlPacketConfig): void {
+        if (this.closed && channel) return
         if (channel && config) {
             this.channel = channel
 
@@ -425,19 +450,53 @@ class WebRtcControlStream implements IControlStream {
             this.channel.bufferedAmountLowThreshold = this.maxBufferedAmount(this.channel)
 
             this.trySendBufferedPackets()
+            this.pointer.writable()
         } else {
             this.channel?.removeEventListener("open", this.boundTrySendBufferedPackets)
             this.channel?.removeEventListener("bufferedamountlow", this.boundTrySendBufferedPackets)
             this.channel?.removeEventListener("message", this.boundMessage)
 
             this.channel = null
+            this.config = null
         }
+    }
+
+    samplePointerStats() {
+        return this.pointer.sampleStats()
+    }
+
+    resetPointerStats() {
+        this.pointer.resetStats()
+    }
+
+    setPointerInterval(ms: number) {
+        this.pointer.setInterval(ms)
+    }
+
+    resetPointer() {
+        this.pointer.reset()
+    }
+
+    close() {
+        if (this.closed) return
+        this.closed = true
+        this.pointer.close()
+        if (this.frame !== null) globalObject().cancelAnimationFrame(this.frame)
+        this.frame = null
+        for (const channel of [this.mouse, this.mouseAbsolute]) {
+            channel.removeEventListener("open", this.pointerWritable)
+            channel.removeEventListener("bufferedamountlow", this.pointerWritable)
+        }
+        this.setChannel(null)
+        this.packetBuffer.length = 0
+        this.onreceive = null
     }
 
     onreceive: ((packet: ControlPacket) => void) | null = null
 
     private boundMessage = this.onMessage.bind(this)
     private onMessage(event: MessageEvent) {
+        if (this.closed) return
         if (!this.config) {
             throw "packet config not configured, but a packet was received"
         }
@@ -450,6 +509,7 @@ class WebRtcControlStream implements IControlStream {
     }
 
     send(input: ClientInputEvent): void {
+        if (this.closed) return
         const LI_ROT_UNKNOWN = 65535
         const LI_TILT_UNKNOWN = 255
         const MC_HEADER_B = 0x001A
@@ -460,31 +520,19 @@ class WebRtcControlStream implements IControlStream {
         let controllerNumber
         switch (input.tag) {
             case ClientInputEvent_Tags.MouseMoveAbsolute:
-                this.mouseState = {
-                    x: input.inner.x,
-                    y: input.inner.y,
-                    referenceWidth: input.inner.referenceWidth,
-                    referenceHeight: input.inner.referenceHeight,
-                }
+                this.pointer.position(input.inner)
                 break
             case ClientInputEvent_Tags.MouseMoveRelative:
-                if ("moveX" in this.mouseState) {
-                    this.mouseState.moveX += input.inner.deltaX
-                    this.mouseState.moveY += input.inner.deltaY
-                } else {
-                    this.mouseState = {
-                        moveX: input.inner.deltaX,
-                        moveY: input.inner.deltaY
-                    }
-                }
+                this.pointer.move(input.inner.deltaX, input.inner.deltaY)
                 break
             case ClientInputEvent_Tags.MouseScrollVertical:
-                this.mouseScrollY += input.inner.scrollY
+                this.pointer.scroll("vertical", input.inner.scrollY)
                 break
             case ClientInputEvent_Tags.MouseScrollHorizontal:
-                this.mouseScrollX += input.inner.scrollX
+                this.pointer.scroll("horizontal", input.inner.scrollX)
                 break
             case ClientInputEvent_Tags.MouseButton:
+                this.pointer.beforeButton()
                 let keyCode = null
                 switch (input.inner.button) {
                     case MouseButton.Left:
@@ -618,6 +666,7 @@ class WebRtcControlStream implements IControlStream {
     }
 
     sendRaw(packet: ControlPacket): void {
+        if (this.closed) return
         this.packetBuffer.push(packet)
 
         this.trySendBufferedPackets()
@@ -641,53 +690,13 @@ class WebRtcControlStream implements IControlStream {
 
     private boundSendBatchedInputs = this.sendBatchedInputs.bind(this)
     private sendBatchedInputs() {
-        if (this.mouse.readyState == "closed" || this.channel?.readyState == "closed") {
+        if (this.closed) return
+        if (this.channel?.readyState == "closed") {
+            this.close()
             return
         }
-        globalObject().requestAnimationFrame(this.boundSendBatchedInputs)
-
-        // -- Send mouse
-        if ("x" in this.mouseState) {
-            this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseMoveAbsolute({
-                x: this.mouseState.x,
-                y: this.mouseState.y,
-                referenceWidth: this.mouseState.referenceWidth,
-                referenceHeight: this.mouseState.referenceHeight,
-                unused: 0,
-            }))
-        } else {
-            const notChanged = this.mouseState.moveX == 0 && this.mouseState.moveY == 0
-            const changed = !notChanged
-
-            if (changed) {
-                this.trySendOn(this.mouse, new ControlPacket.MouseMoveRelative({
-                    deltaX: this.mouseState.moveX,
-                    deltaY: this.mouseState.moveY
-                }))
-            }
-
-            this.mouseState = {
-                moveX: 0,
-                moveY: 0,
-            }
-        }
-
-        // -- Send Mouse Scroll
-        if (this.mouseScrollX != 0) {
-            this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseHorizontalScroll({
-                scrollAmount: this.mouseScrollX
-            }))
-            this.mouseScrollX = 0
-        }
-        if (this.mouseScrollY != 0) {
-            this.trySendOn(this.mouseAbsolute, new ControlPacket.MouseScroll({
-                scrollAmount1: this.mouseScrollY,
-                scrollAmount2: this.mouseScrollY,
-                zero: 0,
-            }))
-            this.mouseScrollY = 0
-        }
-
+        this.frame = globalObject().requestAnimationFrame(this.boundSendBatchedInputs)
+        this.pointer.frame()
         this.sendKeysCompact()
     }
 
@@ -770,23 +779,18 @@ class WebRtcControlStream implements IControlStream {
         return gamepads as ActiveGamepads
     }
 
-    private trySendOn(channel: RTCDataChannel, packet: ControlPacket) {
-        if (!this.config) {
-            return
-        }
-        if (channel.readyState != "open") {
-            return
-        }
-
-        if (channel.bufferedAmount > this.maxBufferedAmount(channel)) {
-            // Cannot send more packets because of buffered amount
-            // -> Drop the packet
-            return
-        }
+    private trySendOn(channel: RTCDataChannel, packet: ControlPacket): boolean {
+        if (!this.config || channel.readyState !== "open") return false
+        if (channel.bufferedAmount > this.maxBufferedAmount(channel)) return false
 
         const buffer = controlPacketSerialize(this.config, packet)
-        if (buffer) {
+        if (!buffer) return false
+        try {
             channel.send(buffer)
+            return true
+        } catch {
+            // A channel may close or run out of buffer space between the check and send.
+            return false
         }
     }
 }

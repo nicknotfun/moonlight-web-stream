@@ -2,7 +2,6 @@ import { Api, apiWebRTCConfiguration, apiWebRTCOffer } from "../api"
 import { Component } from "../component/index"
 import { Settings, TransportType } from "../component/settings_menu"
 import { ControlPacket, ControlPacket_Tags, TerminationReason_Tags, VideoFormats } from "../uniffi/moonlight_common_bindings"
-import { wait } from "../util"
 import { AudioPlayer, AudioPlayerSetup } from "./audio/index"
 import { defaultStreamInputConfig, StreamInput } from "./input"
 import { Logger, LogMessageInfo } from "./log"
@@ -93,7 +92,23 @@ function isFirefox(): boolean {
 }
 
 const WEBRTC_CONNECT_TIMEOUT_MS = 15000
-const FALLBACK_RECONNECT_DELAY_MS = 500
+const WEBSOCKET_STARTUP_TIMEOUT_MS = 30000
+
+async function waitForConnection(
+    connected: Promise<TransportConnectData>,
+    closed: Promise<TransportShutdown>,
+    timeoutMs: number,
+): Promise<TransportConnectData | TransportShutdown> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<TransportShutdown>(resolve => {
+        timer = setTimeout(() => resolve("failednoconnect"), timeoutMs)
+    })
+    try {
+        return await Promise.race([closed, connected, timeout])
+    } finally {
+        clearTimeout(timer)
+    }
+}
 
 export class Stream implements Component {
     private logger: Logger = new Logger()
@@ -110,6 +125,8 @@ export class Stream implements Component {
     private eventTarget = new EventTarget()
 
     private transportOverride: TransportType | null = null
+    private stopped = false
+    private cancelConnection: (() => void) | null = null
 
     private videoRenderer: VideoRenderer | null = null
     private audioPlayer: AudioPlayer | null = null
@@ -172,7 +189,7 @@ export class Stream implements Component {
         if (desiredTransport == "auto") {
             shutdownReason = await this.tryWebRTCTransport()
 
-            if (shutdownReason == "failednoconnect") {
+            if (!this.stopped && shutdownReason == "failednoconnect") {
                 this.debugLog("Failed to establish WebRTC connection. Falling back to Web Socket transport.", { type: "ifErrorDescription" })
                 shutdownReason = await this.tryWebSocketTransport()
             }
@@ -182,21 +199,41 @@ export class Stream implements Component {
             shutdownReason = await this.tryWebSocketTransport()
         }
 
+        this.cancelConnection = null
         this.stats.setTransport(null)
-        if (shutdownReason == "disconnect") {
+        if (this.stopped || shutdownReason == "disconnect") {
             return
         }
-        this.debugLog(shutdownReason == "failed"
+        // Signal the viewer as well as the log so a network failure releases
+        // pointer lock even when no termination packet arrived from the host.
+        const message = shutdownReason === "failed"
             ? "The stream connection was lost"
-            : "Tried all configured transport options but no connection was possible", { type: "fatal" })
+            : "Tried all configured transport options but no connection was possible"
+        const event: InfoEvent = new CustomEvent("stream-info", {
+            detail: { type: "streamEnded", graceful: false, message }
+        })
+        this.eventTarget.dispatchEvent(event)
     }
 
     private transport: Transport | null = null
 
+    private watchTransport(transport: Transport) {
+        transport.controlStream.onreceive = this.boundReceivePacket
+        const onConnect = new Promise<TransportConnectData>(resolve => {
+            transport.onconnect = resolve
+        })
+        const onClose = new Promise<TransportShutdown>(resolve => {
+            transport.onclose = resolve
+            // Closing a local RTCPeerConnection need not fire a state change.
+            this.cancelConnection = () => resolve("disconnect")
+        })
+        return { onConnect, onClose }
+    }
+
     private setTransport(transport: Transport) {
         if (this.transport) {
             this.debugLog("Closing old transport")
-            this.transport.close()
+            void this.closeTransport()
         }
         this.debugLog("Setting new transport")
 
@@ -240,28 +277,27 @@ export class Stream implements Component {
         this.debugLog("Trying WebRTC transport")
 
         const options = await this.createTransportOptions()
+        if (this.stopped) return "disconnect"
         if (!options) return "failednoconnect"
 
         let transport: WebRTCTransport
         try {
             const config = await apiWebRTCConfiguration(this.api)
+            if (this.stopped) return "disconnect"
             transport = new WebRTCTransport(this.api, config, this.logger)
         } catch {
             this.debugLog("Failed to initialize WebRTC", { type: "ifErrorDescription" })
             return "failednoconnect"
         }
-        transport.controlStream.onreceive = this.boundReceivePacket
-
-        const onConnect = new Promise<TransportConnectData>(resolve => {
-            transport.onconnect = resolve
-        })
-        const onClose = new Promise<TransportShutdown>(resolve => {
-            transport.onclose = resolve
-        })
+        const { onConnect, onClose } = this.watchTransport(transport)
 
         try {
             // Create offer
             const offer = await transport.createOffer(options)
+            if (this.stopped) {
+                await transport.close()
+                return "disconnect"
+            }
 
             // Send Request
             this.debugLog("Sending Offer and waiting for Answer")
@@ -277,22 +313,18 @@ export class Stream implements Component {
             return "failednoconnect"
         }
 
-        // Set Transport
+        if (this.stopped) {
+            await transport.close()
+            return "disconnect"
+        }
         this.setTransport(transport)
 
         // Wait for negotiation, but don't let a stuck ICE check block fallback forever.
-        const onTimeout: Promise<TransportShutdown> =
-            wait(WEBRTC_CONNECT_TIMEOUT_MS)
-                .then(() => "failednoconnect")
-
-        const connectData: TransportShutdown | TransportConnectData = await Promise.race([
-            onConnect,
-            onClose,
-            onTimeout,
-        ])
+        const connectData = await waitForConnection(onConnect, onClose, WEBRTC_CONNECT_TIMEOUT_MS)
+        if (this.stopped) return "disconnect"
         if (typeof connectData == "string") {
             this.debugLog(`webrtc connection failed: ${connectData}`)
-            await transport.close()
+            await this.closeTransport()
             // connection failed
             return connectData
         }
@@ -308,6 +340,7 @@ export class Stream implements Component {
         this.debugLog("Trying Web Socket transport")
 
         const options = await this.createTransportOptions()
+        if (this.stopped) return "disconnect"
         if (!options) {
             return null
         }
@@ -320,31 +353,19 @@ export class Stream implements Component {
             return "failednoconnect"
         }
 
-        // Add listeners
-        transport.controlStream.onreceive = this.boundReceivePacket
+        const { onConnect, onClose } = this.watchTransport(transport)
 
-        const onConnect = new Promise<TransportConnectData>(resolve => {
-            transport.onconnect = resolve
-        })
-        const onClose = new Promise<TransportShutdown>(resolve => {
-            transport.onclose = resolve
-        })
-
+        let connectData: TransportConnectData | TransportShutdown
         try {
-            await transport.startStream(options)
+            // Bound both the browser handshake and the host's stream response.
+            const started = transport.startStream(options).then(() => onConnect)
+            connectData = await waitForConnection(started, onClose, WEBSOCKET_STARTUP_TIMEOUT_MS)
         } catch {
             this.debugLog("Failed to open WebSocket", { type: "ifErrorDescription" })
-            await transport.close()
-            return "failednoconnect"
+            connectData = "failednoconnect"
         }
 
-        this.setTransport(transport)
-
-        const connectData = await Promise.race([
-            onConnect,
-            onClose,
-        ])
-
+        if (this.stopped) connectData = "disconnect"
         if (typeof connectData == "string") {
             this.debugLog(`web socket connection failed: ${connectData}`)
             await transport.close()
@@ -352,18 +373,21 @@ export class Stream implements Component {
             return connectData
         }
 
+        this.setTransport(transport)
         return this.runConnected(transport, connectData, onClose)
     }
 
     private async runConnected(transport: Transport, connectData: TransportConnectData, onClose: Promise<TransportShutdown>): Promise<TransportShutdown> {
         try {
-            await this.onConnect(connectData)
+            // A peer can disconnect while a decoder or worker is still starting.
+            const reason = await Promise.race([onClose, this.onConnect(connectData)])
+            return reason ?? await onClose
         } catch {
             this.debugLog("Failed to initialize stream playback", { type: "fatalDescription" })
-            await transport.close()
             return "failed"
+        } finally {
+            if (this.transport === transport) await this.closeTransport()
         }
-        return onClose
     }
 
     private async onConnect(connectData: TransportConnectData) {
@@ -388,6 +412,7 @@ export class Stream implements Component {
 
         // Create pipelines
         await this.createPipelines(connectData)
+        if (!this.transport) return
 
         event = new CustomEvent("stream-info", {
             detail: {
@@ -403,6 +428,7 @@ export class Stream implements Component {
     private async createPipelines(connectData: TransportConnectData): Promise<void> {
         // Print supported pipes
         const pipesInfo = await gatherPipeInfo()
+        if (!this.transport) return
 
         this.logger.debug(`Supported Pipes: {`)
         let isFirst = true
@@ -421,6 +447,7 @@ export class Stream implements Component {
             this.createAudioPlayer(connectData.audioType, connectData.audioSetup),
             this.configureMicrophone(connectData.microphoneType),
         ])
+        if (!this.transport) return
 
         const videoPipelineName = `${connectData.videoType} (transport) -> ${this.videoRenderer?.implementationName} (renderer)`
         this.debugLog(`Using video pipeline: ${videoPipelineName}`)
@@ -470,17 +497,8 @@ export class Stream implements Component {
         return codecs
     }
     private async createVideoRenderer(videoType: TransportVideoType, videoSetup: VideoRendererSetup): Promise<boolean> {
-        if (this.videoRenderer) {
-            this.debugLog("Found an old video renderer -> cleaning it up")
-
-            this.videoRenderer.unmount(this.divElement)
-            this.videoRenderer.cleanup()
-            this.videoRenderer = null
-        }
-        if (!this.transport) {
-            this.debugLog("Failed to setup video without transport")
-            return false
-        }
+        const transport = this.transport
+        if (!transport) return false
 
         const supportedVideoCodecs = emptyVideoCodecs()
         supportedVideoCodecs[videoSetup.codec] = true
@@ -493,53 +511,48 @@ export class Stream implements Component {
         }
 
         const pipeline = await selectVideoPipeline(videoType, videoSettings, this.logger)
-        if (!pipeline) {
+        if (!pipeline || transport !== this.transport) {
             return false
         }
         this.logger.debug(`Trying to build video pipeline ${pipelineToString(pipeline)}`)
 
-        this.videoRenderer = await this.transport.connectVideoPipeline(pipeline) as VideoRenderer
+        const renderer = await transport.connectVideoPipeline(pipeline) as VideoRenderer
+        if (transport !== this.transport) {
+            this.cleanupPipe(renderer)
+            return false
+        }
 
-        this.videoRenderer.mount(this.divElement)
-        await this.videoRenderer.setup(videoSetup)
+        this.videoRenderer = renderer
+        renderer.mount(this.divElement)
+        await renderer.setup(videoSetup)
 
         return true
     }
     private async createAudioPlayer(audioType: TransportAudioType, audioSetup: AudioPlayerSetup): Promise<boolean> {
-        if (this.audioPlayer) {
-            this.debugLog("Found an old audio player -> cleaning it up")
-
-            this.audioPlayer.unmount(this.divElement)
-            this.audioPlayer.cleanup()
-            this.audioPlayer = null
-        }
-        if (!this.transport) {
-            this.debugLog("Failed to setup audio without transport")
-            return false
-        }
+        const transport = this.transport
+        if (!transport) return false
 
         const pipeline = await selectAudioPipeline(audioType, {}, this.logger)
-        if (!pipeline) {
+        if (!pipeline || transport !== this.transport) {
             return false
         }
         this.logger.debug(`Trying to build audio pipeline ${pipelineToString(pipeline)}`)
 
-        this.audioPlayer = await this.transport.connectAudioPipeline(pipeline) as AudioPlayer
+        const player = await transport.connectAudioPipeline(pipeline) as AudioPlayer
+        if (transport !== this.transport) {
+            this.cleanupPipe(player)
+            return false
+        }
 
-        this.audioPlayer.mount(this.divElement)
-        await this.audioPlayer.setup(audioSetup)
+        this.audioPlayer = player
+        player.mount(this.divElement)
+        await player.setup(audioSetup)
 
         return true
     }
     private async configureMicrophone(type: string | null) {
-        if (!type) {
-            return
-        }
-
-        if (!this.transport) {
-            this.debugLog("Failed to setup microphone without transport")
-            return
-        }
+        const transport = this.transport
+        if (!this.settings.microphone || !type || !transport) return
 
         // TODO: make this more dynamic
         let pipeline: Pipeline | null = null
@@ -551,7 +564,12 @@ export class Stream implements Component {
             return
         }
 
-        this.microphoneListener = await this.transport.connectMicrophonePipeline(pipeline)
+        const listener = await transport.connectMicrophonePipeline(pipeline)
+        if (transport !== this.transport) {
+            this.cleanupPipe(listener)
+            return
+        }
+        this.microphoneListener = listener
     }
 
     mount(parent: HTMLElement): void {
@@ -571,13 +589,48 @@ export class Stream implements Component {
         return this.microphoneListener
     }
 
-    async stop(): Promise<boolean> {
-        // Stop transport
-        this.stats.setEnabled(false)
-        this.stats.setTransport(null)
-        await this.transport?.close()
-        this.transport = null
+    private cleanupPipe(pipe: Pipe | null, mounted = false) {
+        if (!pipe) return
+        if (mounted && "unmount" in pipe && typeof pipe.unmount === "function") {
+            try {
+                pipe.unmount(this.divElement)
+            } catch {
+                this.logger.debug("Stream element already detached")
+            }
+        }
+        if ("cleanup" in pipe && typeof pipe.cleanup === "function") {
+            try {
+                pipe.cleanup()
+            } catch {
+                // A failed decoder must not prevent the other resources closing.
+                this.logger.debug("Failed to release a stream pipeline")
+            }
+        }
+    }
 
+    private async closeTransport() {
+        const transport = this.transport
+        this.transport = null
+        this.input.setControlStream(null)
+        // Stop local capture synchronously, before any network teardown.
+        this.cleanupPipe(this.microphoneListener)
+        this.microphoneListener = null
+        this.cleanupPipe(this.audioPlayer, true)
+        this.audioPlayer = null
+        this.cleanupPipe(this.videoRenderer, true)
+        this.videoRenderer = null
+        this.stats.setTransport(null)
+        if (transport) {
+            transport.controlStream.onreceive = null
+            await transport.close()
+        }
+    }
+
+    async stop(): Promise<boolean> {
+        this.stopped = true
+        this.cancelConnection?.()
+        this.stats.setEnabled(false)
+        await this.closeTransport()
         return true
     }
 

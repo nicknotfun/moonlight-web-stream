@@ -98,11 +98,12 @@ export class AudioDecoderPipe implements DataAudioPlayer {
     }
 
     cleanup(): void {
+        this.errored = true
         if ("cleanup" in this.base && typeof this.base.cleanup == "function") {
             this.base.cleanup()
         }
 
-        this.decoder.close()
+        if (this.decoder.state !== "closed") this.decoder.close()
     }
 
     getBase(): Pipe | null {

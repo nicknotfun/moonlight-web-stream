@@ -5,6 +5,7 @@ export type StatValue = string | number
 type Stats = Record<string, StatValue>
 
 export type StreamStatsData = {
+    mouseCapture?: string
     transportName: string
     videoPipeline: string | null
     audioPipeline: string | null
@@ -35,7 +36,8 @@ export class StreamStats {
     private generation = 0
     private video: { name: string, pipe: Pipe | null } | null = null
     private audio: { name: string, pipe: Pipe | null } | null = null
-    private rtts: { time: number, value: number }[] = []
+    private readonly rtts: { time: number, value: number }[] = []
+    private readonly sortedRtts: number[] = []
 
     setTransport(transport: Transport | null) {
         if (this.transport === transport) return
@@ -67,27 +69,37 @@ export class StreamStats {
         this.setEnabled(!this.enabled)
     }
 
-    private restart() {
+    private readonly restart = () => {
         ++this.generation
         if (this.timer != null) clearTimeout(this.timer)
         this.timer = null
         this.transport?.resetStats?.()
-        this.rtts = []
+        this.rtts.length = this.sortedRtts.length = 0
         this.onUpdate?.(null)
+
+        // Suspend only the optional stats work in background tabs. A fresh
+        // baseline on return avoids counting the hidden interval as latency.
+        const page = typeof document !== "undefined" ? document : null
         if (this.enabled && this.transport) {
-            void this.sample(this.transport, this.generation)
+            page?.addEventListener("visibilitychange", this.restart)
+            if (!page?.hidden) void this.sample(this.transport, this.generation)
+        } else {
+            page?.removeEventListener("visibilitychange", this.restart)
         }
     }
 
     private recordRtt(values: Stats) {
         const now = performance.now()
-        this.rtts = this.rtts.filter(sample => now - sample.time < WINDOW_MS)
+        while (this.rtts.length && now - this.rtts[0].time >= WINDOW_MS) this.rtts.shift()
         const value = values.networkRttMs ?? values.relayToClientRttMs
         if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return
         this.rtts.push({ time: now, value })
         // Summarize observed samples, never synthetic per-packet latencies.
         if (this.rtts.length >= 20) {
-            const sorted = this.rtts.map(sample => sample.value).sort((a, b) => a - b)
+            const sorted = this.sortedRtts
+            sorted.length = this.rtts.length
+            for (let i = 0; i < sorted.length; i++) sorted[i] = this.rtts[i].value
+            sorted.sort((a, b) => a - b)
             values.clientRttP95Ms = sorted[Math.ceil(sorted.length * 0.95) - 1]
         }
     }

@@ -25,7 +25,7 @@ export interface AudioPlayer extends Component, Pipe {
 export interface TrackAudioPlayer extends Pipe {
     // static readonly type = "audiotrack"
 
-    setTrack(track: MediaStreamTrack): void
+    setTrack(track: MediaStreamTrack): void | Promise<void>
 }
 
 export type AudioDecodeUnit = {

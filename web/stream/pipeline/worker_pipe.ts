@@ -3,6 +3,7 @@ import { Logger } from "../log"
 import { OffscreenCanvasRenderer } from "../video/offscreen_canvas"
 import { getPipe, Pipe, PipeInfo, Pipeline, pipelineToString, PipeStatic } from "./index"
 import { addPipePassthrough } from "./pipes"
+import { probeWorkerPipeline } from "./worker_probe"
 import { ToMainMessage, ToWorkerMessage, WorkerMessage } from "./worker_types"
 
 export function createPipelineWorker(): Worker | null {
@@ -18,35 +19,6 @@ export interface WorkerReceiver extends Pipe {
 }
 
 export class WorkerPipe implements WorkerReceiver {
-    protected static async getInfoInternal(pipeline: Pipeline): Promise<PipeInfo> {
-        const worker = createPipelineWorker()
-        if (!worker) {
-            return {
-                environmentSupported: false
-            }
-        }
-
-        const sendMessage: ToWorkerMessage = { checkSupport: pipeline }
-        worker.postMessage(sendMessage)
-
-        const info = await new Promise<PipeInfo>((resolve, reject) => {
-            worker.onmessage = (event) => {
-                const message = event.data as ToMainMessage
-
-                if ("checkSupport" in message) {
-                    resolve(message.checkSupport)
-                } else if ("log" in message) {
-                    throw message.log
-                } else {
-                    throw "Failed to get info about worker pipeline because it returned a wrong message"
-                }
-            }
-            worker.onerror = reject
-        })
-
-        return info
-    }
-
     readonly implementationName: string
 
     private logger: Logger | null
@@ -145,8 +117,8 @@ export function workerPipe(name: string, pipeline: Pipeline): PipeStatic {
     class CustomWorkerPipe extends WorkerPipe {
         static readonly pipeName = name
 
-        static async getInfo(): Promise<PipeInfo> {
-            return await this.getInfoInternal(pipeline)
+        static getInfo(): Promise<PipeInfo> {
+            return probeWorkerPipeline(pipeline, createPipelineWorker)
         }
 
         static readonly baseType = "workeroutput"

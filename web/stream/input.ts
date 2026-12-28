@@ -4,6 +4,7 @@ import { U16_MAX } from "./buffer"
 import { areGamepadStatesEqual, ControllerConfig, emptyGamepadState, extractGamepadState, GamepadState, SUPPORTED_BUTTONS } from "./gamepad"
 import { StreamCapabilities } from "./index"
 import { convertToKey, convertToModifiers, emptyKeyModifiers } from "./keyboard"
+import { PointerPreferences, pointerPreferences, RelativeMotion } from "./pointer"
 import { convertToButton } from "./mouse"
 import { IControlStream } from "./transport/index"
 
@@ -31,6 +32,7 @@ export type MouseMode = "relative" | "follow" | "localCursor" | "pointAndDrag"
 export type TouchMode = "touch" | "mouseRelative" | "localCursor" | "pointAndDrag"
 
 export type StreamInputConfig = {
+    pointer: PointerPreferences
     mouseMode: MouseMode
     mouseScrollMode: MouseScrollMode,
     touchMode: TouchMode
@@ -40,6 +42,7 @@ export type StreamInputConfig = {
 
 export function defaultStreamInputConfig(): StreamInputConfig {
     return {
+        pointer: pointerPreferences(),
         mouseMode: "follow",
         mouseScrollMode: "highres",
         touchMode: "mouseRelative",
@@ -77,20 +80,35 @@ export class StreamInput {
         }
     }
 
-    setControlStream(controlStream: IControlStream) {
-        // Clear state
-        this.raiseAllKeys()
-
+    setControlStream(controlStream: IControlStream | null) {
+        this.releaseInput()
         this.controlStream = controlStream
+        if (controlStream) {
+            controlStream.setPointerInterval?.(this.config.pointer.interval)
+        } else {
+            this.connected = false
+            if (this.gamepadRumbleInterval != null) window.clearInterval(this.gamepadRumbleInterval)
+            this.gamepadRumbleInterval = null
+            this.gamepads.length = 0
+        }
+    }
+
+    canPacePointer(): boolean {
+        return !!this.controlStream?.setPointerInterval
     }
 
     setConfig(config: StreamInputConfig) {
+        if (this.config.mouseMode !== config.mouseMode) this.releaseMouse()
+        if (this.config.touchMode !== config.touchMode) this.clearTouches()
+        if (this.config.mouseScrollMode !== config.mouseScrollMode) this.resetScrollRemainder()
+        if (this.config.pointer.sensitivity !== config.pointer.sensitivity ||
+            this.config.pointer.invert !== config.pointer.invert) this.motion.reset()
+        if (this.config.pointer.interval !== config.pointer.interval) {
+            this.controlStream?.setPointerInterval?.(config.pointer.interval)
+        }
         Object.assign(this.config, config)
-
-        // Touch
-        this.primaryTouch = null
-        this.touchTracker.clear()
     }
+
     getConfig(): StreamInputConfig {
         return this.config
     }
@@ -211,51 +229,81 @@ export class StreamInput {
     }
 
     // -- Mouse
+    private readonly pressedButtons = new Set<MouseButton>()
+    private readonly touchMotion = new RelativeMotion()
+    private readonly motion = new RelativeMotion()
+    private readonly sendMotion = this.sendMouseMove.bind(this)
+    private rawPointer = false
+
+    setRawPointer(raw: boolean) {
+        if (this.rawPointer !== raw) {
+            this.releaseMouse()
+            this.rawPointer = raw
+        }
+    }
+
+    releaseInput() {
+        this.raiseAllKeys()
+        this.releaseMouse()
+        this.clearTouches()
+    }
+
+    releaseMouse() {
+        this.controlStream?.resetPointer?.()
+        this.motion.reset()
+        this.resetScrollRemainder()
+        for (const button of this.pressedButtons) this.sendMouseButton(false, button)
+        this.pressedButtons.clear()
+    }
+
     onMouseDown(event: MouseEvent, rect: DOMRect) {
         const button = convertToButton(event)
-        if (button == null) {
-            return
-        }
+        if (button == null || !this.controlStream || this.pressedButtons.has(button)) return
 
-        if (this.config.mouseMode == "relative" || this.config.mouseMode == "follow") {
-            this.sendMouseButton(true, button)
-        } else if (this.config.mouseMode == "localCursor") {
+        if (this.config.mouseMode === "localCursor") {
             this.initializeLocalCursor(rect, event.clientX, event.clientY)
             this.sendLocalCursorPosition()
-            this.sendMouseButton(true, button)
-        } else if (this.config.mouseMode == "pointAndDrag") {
-            this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect, button)
+        } else if (this.config.mouseMode === "pointAndDrag") {
+            if (!this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect)) return
         }
+        this.sendMouseButton(true, button)
+        this.pressedButtons.add(button)
     }
-    onMouseUp(event: MouseEvent) {
-        const button = convertToButton(event)
-        if (button == null) {
-            return
-        }
 
-        if (this.config.mouseMode == "relative" || this.config.mouseMode == "follow" || this.config.mouseMode == "localCursor") {
-            this.sendMouseButton(false, button)
-        } else if (this.config.mouseMode == "pointAndDrag") {
-            this.sendMouseButton(false, button)
-        }
+    onMouseUp(event: MouseEvent): boolean {
+        const button = convertToButton(event)
+        if (button == null || !this.pressedButtons.delete(button)) return false
+        this.sendMouseButton(false, button)
+        return true
     }
+
+    onRawMove(event: MouseEvent) {
+        if (!this.rawPointer || this.config.mouseMode !== "relative") return
+        this.relativeMove(event.movementX, event.movementY)
+    }
+
+    private relativeMove(dx: number, dy: number) {
+        const { sensitivity, invert } = this.config.pointer
+        this.motion.move(dx * sensitivity, (invert ? -dy : dy) * sensitivity, this.sendMotion)
+    }
+
     onMouseMove(event: MouseEvent, rect: DOMRect) {
-        if (this.config.mouseMode == "relative") {
-            this.sendMouseMoveClientCoordinates(event.movementX, event.movementY, rect)
-        } else if (this.config.mouseMode == "follow") {
+        if (!(rect.width > 0 && rect.height > 0)) return
+        const mode = this.config.mouseMode
+        if (mode === "relative" || (mode === "pointAndDrag" && this.pressedButtons.size)) {
+            this.relativeMove(event.movementX * this.streamSize[0] / rect.width,
+                event.movementY * this.streamSize[1] / rect.height)
+        } else if (mode === "follow") {
             this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect)
-        } else if (this.config.mouseMode == "localCursor") {
+        } else if (mode === "localCursor") {
             this.initializeLocalCursor(rect, event.clientX, event.clientY)
             this.moveLocalCursorClientCoordinates(event.movementX, event.movementY, rect)
-        } else if (this.config.mouseMode == "pointAndDrag") {
-            if (event.buttons) {
-                // some button pressed
-                this.sendMouseMoveClientCoordinates(event.movementX, event.movementY, rect)
-            }
         }
     }
     onMouseWheel(event: WheelEvent) {
-        this.sendAccumulatedScroll(event.deltaX, -event.deltaY)
+        // 3 browser lines or one page produces one conventional wheel step.
+        const scale = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 120 : 1
+        this.sendAccumulatedScroll(event.deltaX * scale, -event.deltaY * scale)
     }
 
     sendMouseMove(movementX: number, movementY: number) {
@@ -265,10 +313,11 @@ export class StreamInput {
         }))
     }
     sendMouseMoveClientCoordinates(movementX: number, movementY: number, rect: DOMRect) {
+        if (!(rect.width > 0 && rect.height > 0)) return
         const scaledMovementX = movementX / rect.width * this.streamSize[0];
         const scaledMovementY = movementY / rect.height * this.streamSize[1];
 
-        this.sendMouseMove(scaledMovementX, scaledMovementY)
+        this.touchMotion.move(scaledMovementX, scaledMovementY, this.sendMotion)
     }
     sendMousePosition(x: number, y: number, referenceWidth: number, referenceHeight: number) {
         this.controlStream?.send(new ClientInputEvent.MouseMoveAbsolute({
@@ -278,16 +327,11 @@ export class StreamInput {
             referenceHeight,
         }))
     }
-    sendMousePositionClientCoordinates(clientX: number, clientY: number, rect: DOMRect, mouseButton?: number) {
+    sendMousePositionClientCoordinates(clientX: number, clientY: number, rect: DOMRect): boolean {
         const position = this.calcNormalizedPosition(clientX, clientY, rect)
-        if (position) {
-            const [x, y] = position
-            this.sendMousePosition(x * 4096.0, y * 4096.0, 4096.0, 4096.0)
-
-            if (mouseButton != undefined) {
-                this.sendMouseButton(true, mouseButton)
-            }
-        }
+        if (!position) return false
+        this.sendMousePosition(position[0] * 4096, position[1] * 4096, 4096, 4096)
+        return true
     }
     private initializeLocalCursor(rect: DOMRect, clientX?: number, clientY?: number) {
         if (this.localCursorPosition) {
@@ -352,12 +396,8 @@ export class StreamInput {
         }))
     }
     sendMouseWheel(deltaX: number, deltaY: number) {
-        this.controlStream?.send(new ClientInputEvent.MouseScrollHorizontal({
-            scrollX: deltaX
-        }))
-        this.controlStream?.send(new ClientInputEvent.MouseScrollVertical({
-            scrollY: deltaY
-        }))
+        if (deltaX) this.controlStream?.send(new ClientInputEvent.MouseScrollHorizontal({ scrollX: deltaX }))
+        if (deltaY) this.controlStream?.send(new ClientInputEvent.MouseScrollVertical({ scrollY: deltaY }))
     }
 
     private scrollRemainderX = 0
@@ -379,8 +419,8 @@ export class StreamInput {
         } else if (this.config.mouseScrollMode == "normal") {
             const LI_WHEEL_DELTA = 120
 
-            const stepsX = Math.floor(this.scrollRemainderX / LI_WHEEL_DELTA)
-            const stepsY = Math.floor(this.scrollRemainderY / LI_WHEEL_DELTA)
+            const stepsX = Math.trunc(this.scrollRemainderX / LI_WHEEL_DELTA)
+            const stepsY = Math.trunc(this.scrollRemainderY / LI_WHEEL_DELTA)
 
             scrollX += stepsX * LI_WHEEL_DELTA
             scrollY += stepsY * LI_WHEEL_DELTA
@@ -425,6 +465,7 @@ export class StreamInput {
     // action. This prevents the remaining finger from becoming a click/right-click.
     private touchGestureSuppressClick: boolean = false
 
+    private readonly hiddenCursor = { visible: false, x: 0, y: 0 }
     getLocalCursorState(): LocalCursorState {
         if (
             (this.config.touchMode != "localCursor" && this.config.mouseMode != "localCursor") ||
@@ -432,7 +473,7 @@ export class StreamInput {
             this.streamSize[0] <= 0 ||
             this.streamSize[1] <= 0
         ) {
-            return { visible: false, x: 0, y: 0 }
+            return this.hiddenCursor
         }
 
         return {
@@ -537,6 +578,10 @@ export class StreamInput {
                 this.touchGestureSuppressClick = true
             }
         }
+    }
+
+    hasActiveTouch(): boolean {
+        return this.primaryTouch != null
     }
 
     onTouchUpdate(rect: DOMRect) {
@@ -843,15 +888,15 @@ export class StreamInput {
             for (const touch of event.changedTouches) {
                 this.sendTouch(TouchEventType.Cancel, touch, rect)
             }
-        } else {
-            for (const trackedTouch of this.touchTracker.values()) {
-                if (trackedTouch.mouseClicked != null) {
-                    this.sendMouseButton(false, trackedTouch.mouseClicked)
-                    trackedTouch.mouseClicked = null
-                }
-            }
         }
+        this.clearTouches()
+    }
 
+    private clearTouches() {
+        this.touchMotion.reset()
+        for (const trackedTouch of this.touchTracker.values()) {
+            if (trackedTouch.mouseClicked != null) this.sendMouseButton(false, trackedTouch.mouseClicked)
+        }
         this.touchTracker.clear()
         this.primaryTouch = null
         this.touchMouseAction = "default"
@@ -861,6 +906,7 @@ export class StreamInput {
     }
 
     private calcNormalizedPosition(clientX: number, clientY: number, rect: DOMRect): [number, number] | null {
+        if (!(rect.width > 0 && rect.height > 0)) return null
         const x = (clientX - rect.left) / rect.width
         const y = (clientY - rect.top) / rect.height
 
@@ -952,7 +998,7 @@ export class StreamInput {
         }
 
         // Reset rumble
-        this.gamepadRumbleCurrent[0] = { lowFrequencyMotor: 0, highFrequencyMotor: 0, leftTrigger: 0, rightTrigger: 0 }
+        this.gamepadRumbleCurrent[gamepad.index] = { lowFrequencyMotor: 0, highFrequencyMotor: 0, leftTrigger: 0, rightTrigger: 0 }
 
         let capabilities: ControllerCapabilities = {
             analogTriggers: false,
@@ -989,7 +1035,7 @@ export class StreamInput {
             }
         }
 
-        this.sendControllerAdd(this.gamepads.length - 1, SUPPORTED_BUTTONS, capabilities)
+        this.sendControllerAdd(id, SUPPORTED_BUTTONS, capabilities)
 
         if (gamepad.mapping != "standard") {
             showNotification(`Unable to read values of gamepad with mapping ${gamepad.mapping}`, "warn")
@@ -998,12 +1044,12 @@ export class StreamInput {
     onGamepadDisconnect(event: GamepadEvent) {
         const index = this.gamepads.findIndex(value => value?.gamepadIndex == event.gamepad.index)
         if (index != -1) {
-            const id = this.gamepads[index]?.gamepadIndex
-            if (id != null) {
-                this.sendControllerRemove(id)
-            }
-
+            this.sendControllerRemove(index)
             this.gamepads[index] = null
+            if (this.gamepadRumbleInterval != null && !this.gamepads.some(Boolean)) {
+                window.clearInterval(this.gamepadRumbleInterval)
+                this.gamepadRumbleInterval = null
+            }
         }
     }
 
@@ -1014,15 +1060,17 @@ export class StreamInput {
             if (now - this.lastGamepadUpdate < (1000 / this.config.controllerConfig.sendIntervalOverride)) {
                 return
             }
-            this.lastGamepadUpdate = performance.now()
+            this.lastGamepadUpdate = now
         }
 
+        if (this.gamepadRumbleInterval == null) return
+        const pads = navigator.getGamepads()
         for (let gamepadId = 0; gamepadId < this.gamepads.length; gamepadId++) {
             const oldGamepadState = this.gamepads[gamepadId]
             if (oldGamepadState == null) {
-                return
+                continue
             }
-            const gamepad = navigator.getGamepads()[oldGamepadState.gamepadIndex]
+            const gamepad = pads[oldGamepadState.gamepadIndex]
             if (!gamepad) {
                 continue
             }
@@ -1086,6 +1134,7 @@ export class StreamInput {
     }
 
     private onGamepadRumbleInterval() {
+        const pads = navigator.getGamepads()
         for (let id = 0; id < this.gamepads.length; id++) {
             const gamepadIndex = this.gamepads[id]?.gamepadIndex
             if (gamepadIndex == null) {
@@ -1093,7 +1142,7 @@ export class StreamInput {
             }
 
             const rumble = this.gamepadRumbleCurrent[gamepadIndex]
-            const gamepad = navigator.getGamepads()[gamepadIndex]
+            const gamepad = pads[gamepadIndex]
             if (gamepad && rumble) {
                 this.refreshGamepadRumble(rumble, gamepad)
             }

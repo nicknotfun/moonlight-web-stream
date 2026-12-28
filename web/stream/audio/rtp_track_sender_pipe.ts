@@ -16,8 +16,6 @@ export class RtpTrackSenderPipe implements TrackAudioPlayer {
 
     readonly implementationName: string = "rtp_audio_track_sender"
 
-    private track: MediaStreamTrack | null = null
-
     private sender: RTCRtpSender | null = null
 
     constructor() {
@@ -26,25 +24,19 @@ export class RtpTrackSenderPipe implements TrackAudioPlayer {
 
     setRtpSender(sender: RTCRtpSender) {
         this.sender = sender
-
-        this.updateState()
     }
 
-    setTrack(track: MediaStreamTrack) {
-        this.track = track
-
-        this.updateState()
-    }
-
-    private updateState() {
-        if (this.sender && this.track) {
-            this.sender.replaceTrack(this.track)
-        }
+    async setTrack(track: MediaStreamTrack) {
+        // WebRTC attaches the sender before exposing the microphone to the UI.
+        if (!this.sender) throw new Error("Microphone sender unavailable")
+        await this.sender.replaceTrack(track)
     }
 
     cleanup(): void {
-        this.sender?.replaceTrack(null)
+        const sender = this.sender
         this.sender = null
+        // The peer may have already closed. Capture is stopped by MicrophonePipe.
+        void sender?.replaceTrack(null).catch(() => {})
     }
 
     getBase(): Pipe | null {

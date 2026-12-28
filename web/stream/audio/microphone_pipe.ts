@@ -13,10 +13,7 @@ export class MicrophonePipe implements Pipe {
 
     static async getInfo(): Promise<PipeInfo> {
         return {
-            environmentSupported: "navigator" in globalObject() &&
-                "mediaDevices" in navigator &&
-                "getUserMedia" in navigator.mediaDevices &&
-                typeof navigator.mediaDevices.getDisplayMedia == "function"
+            environmentSupported: typeof globalObject().navigator?.mediaDevices?.getUserMedia == "function"
         }
     }
 
@@ -38,34 +35,49 @@ export class MicrophonePipe implements Pipe {
         addPipePassthrough(this)
     }
 
-    private triedToAquire = false
+    private requested = false
+    private closed = false
 
     private async tryRequestMicrophone() {
-        if (this.microphoneTrack || this.triedToAquire) {
-            return
-        }
-        this.triedToAquire = true
+        if (this.closed || this.requested) return
+        this.requested = true
 
-        this.logger?.debug("Trying to aquire microphone")
-
-        let microphone
         try {
-            microphone = await navigator.mediaDevices.getUserMedia({ audio: true })
-        } catch (e) {
-            this.logger?.debug(`Failed to aquire microphone: ${e}`)
-            showNotification(`Failed to aquire microphone!`)
-            return
+            // Permission prompts can outlive the entire session.
+            const microphone = await navigator.mediaDevices.getUserMedia({ audio: true })
+            const track = microphone.getAudioTracks()[0]
+            for (const candidate of microphone.getTracks()) {
+                if (this.closed || candidate !== track) candidate.stop()
+            }
+            if (this.closed) return
+            if (!track) throw new Error("No microphone track")
+            this.microphoneTrack = track
+            await this.base.setTrack(track)
+        } catch {
+            if (this.closed) return
+            this.microphoneTrack?.stop()
+            this.microphoneTrack = null
+            this.logger?.debug("Failed to start microphone")
+            showNotification("Failed to start microphone")
         }
-
-        this.microphoneTrack = microphone.getAudioTracks()[0]
-        this.base.setTrack(this.microphoneTrack)
     }
 
     onUserInteraction() {
-        this.tryRequestMicrophone()
+        if (this.closed) return
+        void this.tryRequestMicrophone()
 
         if ("onUserInteraction" in this.base && typeof this.base.onUserInteraction == "function") {
             return this.base.onUserInteraction(...arguments)
+        }
+    }
+
+    cleanup() {
+        if (this.closed) return
+        this.closed = true
+        this.microphoneTrack?.stop()
+        this.microphoneTrack = null
+        if ("cleanup" in this.base && typeof this.base.cleanup == "function") {
+            this.base.cleanup()
         }
     }
 

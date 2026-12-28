@@ -79,6 +79,8 @@ export function generateControlPacketConfig(): ControlPacketConfig {
 }
 
 export interface IControlStream {
+    resetPointer?(): void
+    setPointerInterval?(ms: number): void
     send(input: ClientInputEvent): void
     sendRaw(packet: ControlPacket): void
 
