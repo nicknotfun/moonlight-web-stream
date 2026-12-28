@@ -150,13 +150,13 @@ pub async fn list_roles(app: Data<App>, admin: Admin) -> Result<Json<GetRolesRes
     let role_results = join_all(roles.iter_mut().map(|role| role.undetailed_role())).await;
 
     let mut out_roles = Vec::with_capacity(role_results.len());
-    for (result, role) in role_results.into_iter().zip(roles) {
+    for result in role_results {
         match result {
             Ok(role) => {
                 out_roles.push(role);
             }
-            Err(err) => {
-                warn!("Failed to query detailed role of {role:?}: {err}");
+            Err(_) => {
+                warn!("Failed to query role details");
             }
         }
     }

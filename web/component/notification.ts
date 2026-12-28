@@ -14,9 +14,7 @@ if (notificationListElement) {
 
 let alertedNotificationListNotFound = false
 
-export function showNotification(message: string, level: NotificationLevel = "error", errorObject?: any) {
-    console.error(message, errorObject)
-
+export function showNotification(message: string, level: NotificationLevel = "error") {
     if (!notificationListElement) {
         if (!alertedNotificationListNotFound) {
             alert("couldn't find the notification element")
@@ -31,7 +29,7 @@ export function showNotification(message: string, level: NotificationLevel = "er
         error = new NotificationComponent(message, ERROR_IMAGE)
     } else if (level == "warn") {
         error = new NotificationComponent(message, WARN_IMAGE)
-    } else if (level = "info") {
+    } else if (level == "info") {
         error = new NotificationComponent(message, INFO_IMAGE)
     } else {
         error = new NotificationComponent(`Unknown notification level (\"${level}\") for message: ${message}`, ERROR_IMAGE)
@@ -45,10 +43,10 @@ export function showNotification(message: string, level: NotificationLevel = "er
 }
 
 function handleError(event: ErrorEvent) {
-    showNotification(`${event.error}`, "error", event)
+    showNotification(`${event.error}`, "error")
 }
 function handleRejection(event: PromiseRejectionEvent) {
-    showNotification(`${event.reason}`, "error", event)
+    showNotification(`${event.reason}`, "error")
 }
 
 window.addEventListener("error", handleError)

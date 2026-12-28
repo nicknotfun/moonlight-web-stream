@@ -41,7 +41,7 @@ impl Stream {
                         let app = match app_ref.access() {
                             Ok(value) => value,
                             Err(err) => {
-                                warn!(stream_id = ?id, error = %err, "failed to aquire app in alive check for stream");
+                                warn!(error = %err, "failed to acquire app during stream health check");
                                 return;
                             }
                         };
@@ -53,7 +53,7 @@ impl Stream {
                             let mut streams = app.streams.write().await;
                             streams.remove(&id);
 
-                            debug!(stream_id = ?id, "removed stopped stream from app");
+                            debug!("removed stopped stream from app");
                             return;
                         }
                     }

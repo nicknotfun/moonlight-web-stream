@@ -1,6 +1,5 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import HtmlWebpackPlugin from 'html-webpack-plugin';
 import CopyPlugin from "copy-webpack-plugin";
 
 // In Node.js versions prior to native support for import.meta.dirname,
@@ -19,6 +18,10 @@ export default {
     },
     module: {
         rules: [
+            {
+                include: path.resolve(__dirname, "web/libopus/libopus.js"),
+                loader: path.resolve(__dirname, "tooling/opus-url.cjs"),
+            },
             {
                 test: /\.tsx?$/,
                 use: "ts-loader",
@@ -47,33 +50,13 @@ export default {
         ],
     },
     plugins: [
-        new HtmlWebpackPlugin({
-            filename: 'index.html',
-            template: './web/index.html',
-            chunks: ['index'],
-            scriptLoading: 'blocking',
-            favicon: "./web/resources/moonlight.svg"
-        }),
-        new HtmlWebpackPlugin({
-            filename: 'stream.html',
-            template: './web/stream.html',
-            chunks: ['stream'],
-            scriptLoading: 'blocking',
-            favicon: "./web/resources/moonlight.svg"
-        }),
-        new HtmlWebpackPlugin({
-            filename: 'admin.html',
-            template: './web/admin.html',
-            chunks: ['admin'],
-            scriptLoading: 'blocking',
-            favicon: "./web/resources/moonlight.svg"
-        }),
+        // Entry filenames are fixed. Keep the script and icon references in
+        // the pages so there is only one icon path and no HTML templating step.
         new CopyPlugin({
             patterns: [
-                {
-                    from: "./web/manifest.json",
-                    to: "manifest.json"
-                },
+                { from: "./web/{index,stream,admin}.html", to: "[name][ext]" },
+                { from: "./web/resources/moonlight.svg", to: "moonlight.svg" },
+                { from: "./web/manifest.json", to: "manifest.json" },
             ],
         }),
     ],

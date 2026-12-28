@@ -60,6 +60,7 @@ export interface Transport {
     /// only callable if microphoneType is not null
     connectMicrophonePipeline(pipeline: Pipeline): Promise<Pipe | null>
 
+    resetStats?(): void
     getStats(): Promise<Record<string, StatValue>>
 }
 

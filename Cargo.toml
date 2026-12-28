@@ -4,6 +4,11 @@ version = "3.1.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
+[features]
+# Optional native HTTP/2 for deployments that negotiate directly with Actix.
+# The default relay build terminates HTTP/2 at its reverse proxy.
+http2 = ["actix-web/http2"]
+
 [dependencies]
 # Cli
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -17,7 +22,12 @@ bytes = "1.12.0"
 async-trait = "0.1.92"
 
 # Http Server
-actix-web = { version = "4.24.2", features = ["rustls-0_23"] }
+# The reverse proxy speaks HTTP/1.1 to this server, including WebSocket upgrades.
+# Keep HTTP/2 at the edge and use Actix's current cookie implementation.
+actix-web = { version = "4.24.2", default-features = false, features = [
+    "macros", "compress-brotli", "compress-gzip", "compress-zstd", "cookies-0_18",
+    "unicode", "compat", "ws", "rustls-0_23",
+] }
 rustls = { version = "0.23.49", default-features = false, features = [
     "logging",
     "std",
@@ -49,7 +59,6 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 tracing-appender = "0.2.6"
 tracing-actix-web = "0.7.21"
-venator = "1.1.0"
 
 # Serialization
 serde = { version = "1.0.230", features = ["derive"] }

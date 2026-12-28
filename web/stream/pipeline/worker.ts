@@ -127,7 +127,7 @@ async function onMessage(message: ToWorkerMessage) {
                 currentPipeline.onWorkerMessage(message.input)
             } else {
                 pipelineErrored = true
-                logger.debug(`Failed to submit worker pipe input because the worker wasn't assigned a pipeline! Message: ${JSON.stringify(message)}`)
+                logger.debug("Received worker input before a pipeline was assigned")
             }
         }
 

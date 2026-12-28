@@ -25,13 +25,14 @@ use crate::{
         audio::AudioChannel,
         control::{ControlChannel, ControlChannelEvent},
         microphone::{MicChannel, MicChannelEvent},
+        stats::{self, StatsChannel},
         video::{VideoChannel, VideoChannelEvent},
     },
     app::AppError,
 };
 
 pub async fn webrtc_loop(
-    mut stream: MoonlightStream,
+    stream: &mut MoonlightStream,
     _peer: &dyn PeerConnection,
     mut audio_channel: AudioChannel,
     mut video_channel: VideoChannel,
@@ -45,6 +46,7 @@ pub async fn webrtc_loop(
 
     let mut last_key_states_sequence_number = 0;
     let mut last_key_states = CompactKeyStates::default();
+    let mut stats: Option<StatsChannel> = None;
 
     let mut moonlight_disconnected = false;
     let mut peer_was_disconnected = true;
@@ -78,11 +80,21 @@ pub async fn webrtc_loop(
 
         select! {
             Some(data_channel) = async { if on_data_channel.is_closed() { pending().await } else { on_data_channel.recv().await } } => {
-                let label = data_channel.label().await?;
-                debug!(data_channel = ?label, "got data channel");
+                // A viewer can close a channel before we receive its announcement.
+                let Ok(label) = data_channel.label().await else { continue };
+                if label == stats::LABEL {
+                    stats = Some(StatsChannel::new(data_channel));
+                    continue;
+                }
+                debug!("got data channel");
 
                 if control_channel.try_add_channel(&label, &data_channel) {
                     continue;
+                }
+            }
+            _ = StatsChannel::tick(&mut stats), if matches!(peer_state, RTCPeerConnectionState::Connected) => {
+                if let Some(stats) = &mut stats {
+                    stats.publish(stream.estimated_rtt().ok());
                 }
             }
             Some(track) = async { if on_track.is_closed() { pending().await } else { on_track.recv().await } } => {
@@ -118,11 +130,14 @@ pub async fn webrtc_loop(
                             continue;
                         }
 
+                        if let Some(stats) = &mut stats {
+                            stats.record_frame(frame.metadata.host_processing_latency);
+                        }
                         video_channel.on_frame(frame);
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
-                        if let ControlPacket::ServerTermination { reason } = &packet {
-                            info!(?reason, "relaying host termination to browser");
+                        if let ControlPacket::ServerTermination { .. } = &packet {
+                            info!("relaying host termination to browser");
                             control_channel.send(packet);
 
                             // Keep SCTP alive until the viewer has received the message
@@ -175,12 +190,12 @@ pub async fn webrtc_loop(
 
                         // Find newly pressed keys
                         for changed_key in (keys & !last_key_states).pressed_iter() {
-                            send_key_change(&mut stream, modifiers, changed_key, KeyAction::Down);
+                            send_key_change(stream, modifiers, changed_key, KeyAction::Down);
                         }
 
                         // Find newly released keys
                         for changed_key in (last_key_states & !keys).pressed_iter() {
-                            send_key_change(&mut stream, modifiers, changed_key, KeyAction::Up);
+                            send_key_change(stream, modifiers, changed_key, KeyAction::Up);
                         }
 
                         // Update last keys

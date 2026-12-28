@@ -866,16 +866,6 @@ video.video-stream {
     display: none;
 }
 
-.video-stats {
-    cursor: default;
-    pointer-events: none;
-
-    color: yellow;
-
-    position: relative;
-    z-index: 1;
-}
-
 .local-touch-cursor {
     position: fixed;
     width: 10px;

@@ -49,8 +49,8 @@ async fn list_hosts(
             spawn(async move {
                 let undetailed = match host.undetailed_host(&mut user).await {
                     Ok(value) => value,
-                    Err(err) => {
-                        warn!("Failed to get undetailed host of {host:?}: {err}");
+                    Err(_) => {
+                        warn!("Failed to get host summary");
                         return;
                     }
                 };

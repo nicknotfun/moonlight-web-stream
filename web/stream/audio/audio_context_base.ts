@@ -57,16 +57,12 @@ export abstract class AudioContextBasePipe implements NodeAudioPlayer {
     abstract setSource(source: AudioNode): void
 
     async reportStats(statsObject: Record<string, StatValue>): Promise<void> {
-        // Both values are in secs -> we convert into ms
-        if (this.audioContext?.baseLatency) {
-            statsObject.audioContextBaseLatencyMs = this.audioContext.baseLatency * 100
-        } else {
-            statsObject.audioContextBaseLatencyMs = "null"
+        // The Web Audio API reports seconds. Zero is a valid measurement.
+        if (this.audioContext?.baseLatency != null) {
+            statsObject.audioContextBaseLatencyMs = this.audioContext.baseLatency * 1000
         }
-        if (this.audioContext?.outputLatency) {
-            statsObject.audioContextOutputLatencyMs = this.audioContext.outputLatency * 100
-        } else {
-            statsObject.audioContextOutputLatencyMs = "null"
+        if (this.audioContext?.outputLatency != null) {
+            statsObject.audioContextOutputLatencyMs = this.audioContext.outputLatency * 1000
         }
 
         if (this.base && "reportStats" in this.base && typeof this.base.reportStats == "function") {

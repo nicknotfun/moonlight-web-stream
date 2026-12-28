@@ -95,6 +95,7 @@ pub async fn patch_user(
                     &admin,
                     StorageUserModify {
                         password: new_password.map(Some),
+                        rehash_from: None,
                         role_id: request.role_id.map(RoleId),
                         client_unique_id: request.client_unique_id,
                     },
@@ -149,13 +150,13 @@ pub async fn list_users(app: Data<App>, admin: Admin) -> Result<Json<GetUsersRes
     let user_results = join_all(users.iter_mut().map(|user| user.detailed_user_no_auth())).await;
 
     let mut out_users = Vec::with_capacity(user_results.len());
-    for (result, user) in user_results.into_iter().zip(users) {
+    for result in user_results {
         match result {
             Ok(user) => {
                 out_users.push(user);
             }
-            Err(err) => {
-                warn!("Failed to query detailed user of {user:?}: {err}");
+            Err(_) => {
+                warn!("Failed to query user details");
             }
         }
     }

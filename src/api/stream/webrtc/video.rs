@@ -78,7 +78,7 @@ impl VideoChannel {
             }
         }
 
-        debug!(formats = ?video_formats_mapping, "found video codecs");
+        debug!(count = video_formats_mapping.len(), "found video codecs");
 
         Ok(Self {
             video_formats: video_formats_mapping,
@@ -143,7 +143,7 @@ impl VideoChannel {
             Box::new(Av1Payloader::default()) as Box<dyn Payloader + Send + Sync>
         };
 
-        debug!(codec = ?format, webrtc_codec = ?codec, "webrtc video channel codec selected");
+        debug!(codec = ?format, payload_type, "webrtc video channel codec selected");
 
         let (frame_sender, mut frame_receiver) = unbounded_channel();
         let (event_sender, event_receiver) = unbounded_channel();
@@ -204,7 +204,7 @@ impl VideoChannel {
                                 } else if buffer.data.starts_with(&[0, 0, 0, 1]) {
                                     &buffer.data[4..]
                                 } else {
-                                    warn!(data_start = ?buffer.data[0..10], "got h264 or h265 annex b data without a 3 or 4 byte start code");
+                                    warn!(len = buffer.data.len(), "got h264 or h265 annex b data without a 3 or 4 byte start code");
                                     &buffer.data
                                 };
 
@@ -296,7 +296,7 @@ impl VideoChannel {
             .instrument(debug_span!("video frame relay")),
         );
 
-        info!(setup = ?setup, codec = ?codec, "finished video track setup");
+        info!(codec = ?format, "finished video track setup");
 
         Ok(())
     }
@@ -338,8 +338,6 @@ impl VideoChannel {
 
                     if let TrackLocalEvent::OnRtcpPacket(packets) = event {
                         for packet in packets {
-                            debug!(packet = %packet, "got rtcp packet");
-
                             let packet = packet.as_any();
 
                             if packet.downcast_ref::<PictureLossIndication>().is_some() {
@@ -375,7 +373,7 @@ fn get_video_formats(sdp: &Session) -> HashMap<VideoFormat, RTCRtpCodecParameter
             match attribute.attribute.as_str() {
                 "rtpmap" => {
                     let Some((pt, codec, clock_rate)) = parse_rtpmap(value) else {
-                        warn!(attribute = ?attribute, "failed to parse rtpmap");
+                        warn!("failed to parse rtpmap");
                         continue;
                     };
 
@@ -383,7 +381,7 @@ fn get_video_formats(sdp: &Session) -> HashMap<VideoFormat, RTCRtpCodecParameter
                 }
                 "fmtp" => {
                     let Some((pt, sdp_fmtp_line)) = parse_fmtp(value) else {
-                        warn!(attribute = ?attribute, "failed to parse fmtp");
+                        warn!("failed to parse fmtp");
                         continue;
                     };
 
@@ -397,7 +395,6 @@ fn get_video_formats(sdp: &Session) -> HashMap<VideoFormat, RTCRtpCodecParameter
     // -- Add all recognized codecs
     for (pt, (codec, clock_rate)) in &codec_and_clock_rate {
         let sdp_fmtp_line = sdp_fmtp_lines.get(pt).unwrap_or(&"");
-        debug!(pt = *pt, codec = ?codec, clock_rate = ?clock_rate, sdp_fmtp_line = ?sdp_fmtp_line, "got codec");
 
         if codec.eq_ignore_ascii_case("H264") {
             if !sdp_fmtp_line.contains("packetization-mode=1") {
@@ -416,7 +413,7 @@ fn get_video_formats(sdp: &Session) -> HashMap<VideoFormat, RTCRtpCodecParameter
                     } else if value.starts_with("f4") {
                         format = VideoFormat::H264High8_444;
                     } else {
-                        debug!(profile_level_id = ?value, "found unknown h264 profile-level-id");
+                        debug!("found unknown h264 profile-level-id");
                     }
                 }
             }
@@ -444,7 +441,7 @@ fn get_video_formats(sdp: &Session) -> HashMap<VideoFormat, RTCRtpCodecParameter
                     match value {
                         "1" => format = VideoFormat::H265,
                         "2" => format = VideoFormat::H265Main10,
-                        _ => debug!(profile_id = ?value, "unknown h265 profile-id"),
+                        _ => debug!("unknown h265 profile-id"),
                     }
                 }
             }
@@ -476,7 +473,7 @@ fn get_video_formats(sdp: &Session) -> HashMap<VideoFormat, RTCRtpCodecParameter
                             // TODO: range extensions
                         }
                         // TODO: how do the Main10 / High10 profiles work?
-                        _ => debug!(profile = ?value, "unknown av1 profile"),
+                        _ => debug!("unknown av1 profile"),
                     }
                 }
             }

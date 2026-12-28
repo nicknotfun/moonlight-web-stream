@@ -1260,17 +1260,6 @@ video.video-stream {
     display: none;
 }
 
-.video-stats {
-    cursor: default;
-    pointer-events: none;
-
-    color: #00f7ff;
-    text-shadow: 0 0 4px black, 2px 2px 4px black, -2px -2px 4px black, 2px -2px 4px black, -2px 2px 4px black;
-
-    position: relative;
-    z-index: 1;
-}
-
 .local-touch-cursor {
     position: fixed;
     width: 10px;

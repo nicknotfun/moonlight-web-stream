@@ -27,6 +27,7 @@ export const frFr: Translations = {
         hideKeyboard: "Masquer le clavier",
         fullscreen: "Plein écran",
         stats: "Stats",
+        statsDetails: "Détail des statistiques",
         exit: "Quitter",
         mouseMode: "Mode souris",
         touchMode: "Mode tactile",

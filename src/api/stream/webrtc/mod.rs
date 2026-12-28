@@ -44,7 +44,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{self};
-use tokio::time::sleep;
+use tokio::time::{interval, sleep, timeout};
 use tokio::{select, spawn};
 use tracing::{Instrument, debug, debug_span, error, info, instrument, warn};
 use webrtc::data_channel::DataChannel;
@@ -58,8 +58,9 @@ use webrtc::peer_connection::{
 
 use crate::api::stream::webrtc::convert::into_webrtc_ice_candidate;
 use crate::api::stream::webrtc::ice_servers::generate_ice_servers;
-use crate::api::stream::{PACKET_SIZE, apply_role_restrictions};
+use crate::api::stream::{PACKET_SIZE, apply_role_restrictions, session::StreamSession};
 use crate::app::App;
+use crate::app::auth::UserAuth;
 use crate::app::host::HostId;
 use crate::app::stream::{ExternalStreamEvent, Stream, StreamId};
 use crate::app::{AppError, user::AuthenticatedUser};
@@ -73,6 +74,7 @@ mod ext_color_space;
 mod forward_interceptor;
 mod ice_servers;
 mod microphone;
+mod stats;
 mod stream;
 mod video;
 
@@ -101,6 +103,7 @@ pub async fn webrtc_options(
     _user: AuthenticatedUser,
 ) -> Result<HttpResponse, AppError> {
     let mut response = HttpResponseBuilder::new(StatusCode::OK);
+    response.insert_header((header::CACHE_CONTROL, "private, no-store"));
     response.append_header(("Accept-Post", "application/sdp"));
 
     // Add ice servers
@@ -132,8 +135,16 @@ pub async fn webrtc_options(
 }
 
 #[get("")]
-pub async fn webrtc_get(_user: AuthenticatedUser) -> Result<HttpResponse, AppError> {
-    Ok(HttpResponse::MethodNotAllowed().finish())
+pub async fn webrtc_get(
+    app: Data<App>,
+    _user: AuthenticatedUser,
+) -> Result<HttpResponse, AppError> {
+    // Access proxies can handle OPTIONS themselves or strip Link headers.
+    // Use the same authentication and transport permissions as the offer.
+    let servers = generate_ice_servers(&app).await?;
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "private, no-store"))
+        .json(serde_json::json!({ "iceServers": servers })))
 }
 
 fn opus_codec() -> RTCRtpCodec {
@@ -262,11 +273,11 @@ impl PeerConnectionEventHandler for WebRtcHandler {
 }
 
 #[post("")]
-#[instrument(skip(app, user, req, session_description), fields(user = %user.id()))]
+#[instrument(skip_all)]
 pub async fn webrtc_post(
     app: Data<App>,
     mut user: AuthenticatedUser,
-    req: HttpRequest,
+    auth: UserAuth,
     session_description: String,
 ) -> Result<HttpResponse, AppError> {
     if !user
@@ -279,11 +290,8 @@ pub async fn webrtc_post(
         return Err(AppError::Forbidden);
     }
 
-    debug!(req = ?req, session_description = ?session_description, "webrtc request");
-
     let offer_sdp = Session::parse(session_description.as_bytes())?;
     let session = WebRTCSessionOffer::from_sdp(&offer_sdp)?;
-    debug!(moonlight_session = ?session, "moonlight session extensions", );
 
     let Some(host_id) = session.host_id else {
         return Err(AppError::HostNotFound);
@@ -425,8 +433,9 @@ pub async fn webrtc_post(
     info!("created server webrtc peer");
 
     // Set remote description
-    if let Err(err) = peer.set_remote_description(offer.clone()).await {
-        error!(error = %err, description = %offer, "failed to set remote description");
+    // SDP and peer parsing errors can include addresses and ICE credentials.
+    if let Err(err) = peer.set_remote_description(offer).await {
+        error!("failed to set remote description");
 
         peer.close().await?;
         return Err(err.into());
@@ -472,8 +481,10 @@ pub async fn webrtc_post(
         fps_x100: session.fps * 100,
         bitrate: session.bitrate,
         packet_size: PACKET_SIZE,
-        // There's not need to encrypt video
-        encryption_flags: EncryptionFlags::AUDIO | EncryptionFlags::FOUNDATION_MICROPHONE,
+        // A dedicated relay may reach Sunshine across a separate network.
+        encryption_flags: EncryptionFlags::VIDEO
+            | EncryptionFlags::AUDIO
+            | EncryptionFlags::FOUNDATION_MICROPHONE,
         streaming_remotely: StreamingConfig::Auto,
         sops: true,
         hdr: session.hdr,
@@ -503,7 +514,12 @@ pub async fn webrtc_post(
     )?;
 
     // Start moonlight stream
-    info!(settings = ?settings, "starting stream");
+    info!(
+        width = settings.width,
+        height = settings.height,
+        fps = settings.fps,
+        "starting stream"
+    );
 
     let apps = client.app_list().await?;
     let app_title = apps
@@ -511,7 +527,12 @@ pub async fn webrtc_post(
         .find(|app| app.id == app_id)
         .map(|app| app.title);
 
-    let moonlight_stream = client
+    let stream_session = StreamSession::new(app.clone(), auth, user.id());
+    if !stream_session.valid().await {
+        peer.close().await?;
+        return Err(AppError::SessionTokenNotFound);
+    }
+    let mut moonlight_stream = client
         .start_stream(settings, VideoCapabilities::default(), app_id)
         .await?;
 
@@ -556,8 +577,8 @@ pub async fn webrtc_post(
     // Complete negotiation
     let answer = peer.create_answer(None).await?;
 
-    if let Err(err) = peer.set_local_description(answer.clone()).await {
-        error!(error = %err, description = %answer, "failed to set local description");
+    if let Err(err) = peer.set_local_description(answer).await {
+        error!("failed to set local description");
 
         peer.close().await?;
         return Err(err.into());
@@ -570,8 +591,8 @@ pub async fn webrtc_post(
         let handler = handler.clone();
 
         async move {
-            if let Err(err) = webrtc_loop(
-                moonlight_stream,
+            let relay = webrtc_loop(
+                &mut moonlight_stream,
                 &*peer,
                 audio_channel,
                 video_channel,
@@ -580,16 +601,44 @@ pub async fn webrtc_post(
                 on_data_channel,
                 on_track,
                 &handler,
-            )
-            .await
-            {
-                error!(error = %err, "webrtc main loop errored, closing stream");
-            }
+            );
+            // Own the relay in select! so revocation drops its input and mic receivers
+            // before shutdown, even if signaling stops during ICE gathering.
+            let revoked = select! {
+                biased;
+                _ = stream_session.revoked() => true,
+                result = relay => {
+                    if let Err(err) = result {
+                        error!(error = %err, "webrtc main loop errored, closing stream");
+                    }
+                    false
+                }
+            };
 
             info!("stopped main webrtc loop, cleaning up");
 
-            if let Err(err) = peer.close().await {
-                warn!(error = %err, "failed to close webrtc peer");
+            let close_peer = async {
+                if let Err(err) = peer.close().await {
+                    warn!(error = %err, "failed to close webrtc peer");
+                }
+            };
+            if revoked {
+                let _ = moonlight_stream.disconnect();
+                // Drive only the host's shutdown. Never poll the relay again.
+                let drain = async {
+                    while moonlight_stream.is_alive() && moonlight_stream.drive().await.is_ok() {}
+                };
+                let (closed, _) = tokio::join!(
+                    biased;
+                    timeout(Duration::from_secs(1), close_peer),
+                    timeout(Duration::from_secs(2), drain),
+                );
+                if closed.is_err() {
+                    warn!("timed out closing revoked webrtc peer");
+                }
+            } else {
+                drop(moonlight_stream);
+                close_peer.await;
             }
 
             // IMPORTANT: we need to manually trigger the close event because the peer doesn't do it
@@ -612,7 +661,7 @@ pub async fn webrtc_post(
     let answer = peer
         .local_description()
         .await
-        .expect("web_post: peer.local_description()");
+        .ok_or(AppError::StreamClosed)?;
 
     // Append additional data to the response
     let mut answer_sdp =
@@ -642,16 +691,19 @@ pub async fn webrtc_post(
         }
     };
     let stream_id = stream.id();
-    debug!(stream_id = ?stream_id, "registered stream inside of the app");
+    debug!("registered stream inside of the app");
 
     spawn({
         let peer = peer.clone();
         let handler = handler.clone();
 
         async move {
+            // Release the signaling receiver for closed peers even during trickle ICE.
+            let mut cleanup = interval(Duration::from_secs(10));
             loop {
                 let event = select! {
-                    _ = sleep(Duration::from_secs(10)) => {
+                    biased;
+                    _ = cleanup.tick() => {
                         let state = {
                             *handler.peer_state.lock().expect("lock peer state")
                         };
@@ -677,14 +729,17 @@ pub async fn webrtc_post(
                         for line in ice_sdp_frag.lines() {
                             #[allow(clippy::collapsible_if)]
                             if let Some(candidate) = line.strip_prefix("a=") {
-                                if let Err(err) = peer.add_ice_candidate(RTCIceCandidateInit {
-                                    candidate: candidate.to_string(),
-                                    ..Default::default()
-                                })
-                                .await {
-                                    warn!(error = %err, candidate = ?candidate, "failed to add trickle ice candidate");
+                                if peer
+                                    .add_ice_candidate(RTCIceCandidateInit {
+                                        candidate: candidate.to_string(),
+                                        ..Default::default()
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    warn!("failed to add trickle ice candidate");
                                 } else {
-                                    debug!(candidate = ?candidate, "added remote ice candidate");
+                                    debug!("added remote ice candidate");
                                 };
                             }
                         }
@@ -693,7 +748,9 @@ pub async fn webrtc_post(
                         info!("closing the stream");
 
                         // IMPORTANT: we need to manually trigger the close event because the peer doesn't do it
-                        handler.on_connection_state_change(RTCPeerConnectionState::Closed).await;
+                        handler
+                            .on_connection_state_change(RTCPeerConnectionState::Closed)
+                            .await;
 
                         if let Err(err) = peer.close().await {
                             warn!(error = %err, "error whilst closing the webrtc peer");
@@ -702,10 +759,8 @@ pub async fn webrtc_post(
                 }
             }
         }
-        .instrument(debug_span!("external event handler", stream_id = ?stream_id))
+        .instrument(debug_span!("external event handler"))
     });
-
-    debug!(answer = ?answer, "sending answer to client");
 
     let mut response = HttpResponse::Created();
 
@@ -761,7 +816,7 @@ pub async fn webrtc_patch(
 }
 
 #[delete("/{stream_id}")]
-#[instrument(skip(app, user), fields(user = %user.id()))]
+#[instrument(skip_all)]
 pub async fn webrtc_delete(
     app: Data<App>,
     mut user: AuthenticatedUser,

@@ -48,8 +48,8 @@ impl MicChannel {
             async move {
                 while let Some(event) = track.poll().await {
                     match event {
-                        TrackRemoteEvent::OnOpen(info) => {
-                            debug!(info = ?info, "current microphone channel");
+                        TrackRemoteEvent::OnOpen(_) => {
+                            debug!("microphone channel opened");
                         }
                         TrackRemoteEvent::OnRtpPacket(packet) => {
                             let timestamp = Duration::from_millis(

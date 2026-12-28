@@ -9,6 +9,9 @@ import { createControllerPacketBitflags } from "../gamepad"
 import { Logger } from "../log"
 import { buildPipeline, getPipe, getRootPipe, Pipe, Pipeline, pipelineInputType, pipelineOutputType, pipelineToString } from "../pipeline"
 import { StatValue } from "../stats"
+import { HostStats } from "./host_stats"
+import { IceCandidateQueue } from "./ice_queue"
+import { rendererCodec, WebRTCStats } from "./rtc_stats"
 import { TrackVideoRenderer } from "../video/index"
 import { generateControlPacketConfig, IControlStream, Transport, TransportConnectData, TransportOptions, TransportShutdown } from "./index"
 
@@ -35,8 +38,6 @@ export class WebRTCTransport implements Transport {
         // Create peer
         this.peer = new RTCPeerConnection(configuration)
         this.controlStream = new WebRtcControlStream(this.peer)
-
-        this.logger?.debug(`Using ice servers ${JSON.stringify(configuration.iceServers?.flatMap(server => server.urls))}`)
 
         // Set Event Listeners
         this.peer.addEventListener("connectionstatechange", this.onStateChange.bind(this))
@@ -79,34 +80,17 @@ export class WebRTCTransport implements Transport {
         }
         const sdp = webrtcSessionOfferApply(offer.sdp ?? "", this.sdpOfferOptions)
 
-        this.logger?.debug(`successfully generated webrtc sdp with options ${JSON.stringify(this.sdpOfferOptions)}`)
-        console.debug("Client Sdp", sdp)
-
-        this.logger?.debug(`starting ice candidate sender`)
-        this.sendIceCandidates()
-
         return sdp
     }
     async setAnswer(response: WebRTCAnswer): Promise<void> {
-        console.debug("server sdp", JSON.stringify(response))
-
-        this.logger?.debug(`received whep response with location "${response.location}"`)
-        // Print ice candidates
-        for (const line of response.answerSdp.split("\r\n")) {
-            if (line.startsWith("a=candidate")) {
-                this.logger?.debug(`received remote ice candidate ${line.substring(2)}`)
-            }
-        }
-
         this.location = response.location
 
         this.sdpAnswer = webrtcSessionAnswerParse(response.answerSdp)
-        this.logger?.debug(`Server responded with extensions ${JSON.stringify(this.sdpAnswer)}`)
-
         await this.peer.setRemoteDescription({
             type: "answer",
             sdp: response.answerSdp,
         })
+        this.iceQueue.setLocation(response.location)
     }
 
     private connectData: TransportConnectData | null = null
@@ -153,14 +137,16 @@ export class WebRTCTransport implements Transport {
     private wasConnected = false
     private onStateChange() {
         if (this.peer.connectionState == "connected") {
-            this.wasConnected = true
-
             this.generateConnectData().then(connectData => {
-                if (this.onconnect) {
-                    this.onconnect(connectData)
-                }
+                if (this.peer.connectionState !== "connected") return
+                this.wasConnected = true
+                this.onconnect?.(connectData)
+            }).catch(() => {
+                this.logger?.debug("Failed to initialize WebRTC tracks")
+                this.onclose?.(this.wasConnected ? "failed" : "failednoconnect")
             })
         } else if (this.peer.connectionState == "failed" || this.peer.connectionState == "closed") {
+            this.iceQueue.close()
             const shutdown = this.wasConnected ? "failed" : "failednoconnect"
 
             if (this.onclose) {
@@ -170,54 +156,22 @@ export class WebRTCTransport implements Transport {
     }
 
     // -- Trickle Ice
-    private iceCandidateSendTimer: number | null = null
-    private pendingIceCandidates: Array<string> = []
+    private readonly iceQueue = new IceCandidateQueue(
+        (location, trickleIceSdpFrag) => fetchApi(this.api, location, "PATCH", {
+            noUrlModify: true,
+            trickleIceSdpFrag,
+            response: "ignore",
+        }, 4000),
+        () => this.logger?.debug("Failed to send ICE candidates")
+    )
+
     private onIceCandidate(event: RTCPeerConnectionIceEvent) {
-        if (!event.candidate) {
-            // Ice Gathering finished
-            this.logger?.debug("ice gathering finished")
-            return
-        }
-
-        const candidate = event.candidate.toJSON().candidate
-        if (candidate) {
-            this.pendingIceCandidates.push(candidate)
-        }
-    }
-
-    private boundSendIceCandidates = this.sendIceCandidates.bind(this)
-    private async sendIceCandidates() {
-        this.iceCandidateSendTimer = null
-        if (this.iceCandidateSendTimer != null) {
-            globalObject().clearTimeout(this.iceCandidateSendTimer)
-        }
-
-        for (const candidate of this.pendingIceCandidates) {
-            this.logger?.debug(`sending ice candidate: ${candidate}`)
-        }
-
-        if (this.location && this.pendingIceCandidates.length > 0) {
-            const trickleIceSdpFrag = this.pendingIceCandidates.map(x => `a=${x}`).join("\r\n")
-
-            await fetchApi(this.api, this.location, "PATCH", {
-                noUrlModify: true,
-                trickleIceSdpFrag,
-                response: "ignore",
-            })
-
-            this.pendingIceCandidates = []
-        }
-
-        if (this.peer.iceGatheringState != "complete") {
-            this.iceCandidateSendTimer = globalObject().setTimeout(this.boundSendIceCandidates, 2000)
-        }
+        this.iceQueue.add(event.candidate?.candidate)
     }
 
     // -- Control Stream / Media
     private onDataChannel(event: RTCDataChannelEvent) {
         const channel = event.channel
-
-        this.logger?.debug(`received data channel with label: ${channel.label}`)
 
         if (channel.label == "moonlight.control") {
             const config = generateControlPacketConfig()
@@ -233,7 +187,7 @@ export class WebRTCTransport implements Transport {
         }
         const track = event.track
 
-        this.logger?.debug(`received track with label: ${track.label}, kind: ${track.kind}`)
+        this.logger?.debug(`received track of kind: ${track.kind}`)
 
         if (track.kind == "video") {
             track.contentHint = "motion"
@@ -317,133 +271,52 @@ export class WebRTCTransport implements Transport {
     }
 
     async close(): Promise<void> {
-        // Close the peer
+        this.iceQueue.close()
         this.peer.close()
-
-        // Delete the ice candidate send loop
-        globalObject().clearTimeout(this.iceCandidateSendTimer)
-        this.iceCandidateSendTimer = null
+        this.resetStats()
 
         // Delete our current session on the server
-        if (this.location) {
+        const location = this.location
+        this.location = null
+        if (location) {
             try {
-                await fetchApi(this.api, this.location, "DELETE", {
+                await fetchApi(this.api, location, "DELETE", {
                     keepalive: true,
                     noUrlModify: true,
                     response: "ignore",
-                })
-            } catch (e) {
-                console.debug("failed to DELETE webrtc session", e)
+                }, 3000)
+            } catch {
+                this.logger?.debug("Failed to delete WebRTC session")
             }
         }
     }
 
     private async findOutCodec(): Promise<keyof VideoFormats> {
-        let tries = 0
-
-        while (true) {
-            const stats = await this.peer.getStats()
-            for (const [_key, value] of stats) {
-                // Video Stream
-                if ("type" in value && "kind" in value
-                    && value.type == "inbound-rtp" && value.kind == "video"
-                ) {
-
-                }
-            }
-            tries += 1
-            if (tries > 10) {
-                this.logger?.debug(`failed to determine codec using stats after ${tries} tries, assuming h264`)
-                return "h264"
-            }
-
+        // Use a separate collector so startup never seeds the overlay.
+        const stats = new WebRTCStats()
+        for (let attempt = 0; attempt < 10; attempt++) {
+            if (this.peer.connectionState !== "connected") break
+            const codec = rendererCodec(stats.sample(await this.peer.getStats()).codec)
+            if (codec) return codec
             await wait(100)
         }
+        this.logger?.debug("No negotiated codec reported, assuming H264 for the renderer")
+        return "h264"
     }
 
-    private lastTotalDecodeTime = 0
-    private lastTotalProcessingDelay = 0
-    private lastFramesDecoded = 0
+    private stats = new WebRTCStats()
+    private readonly hostStats = new HostStats()
+
+    resetStats(): void {
+        // An in-flight report must not seed a new sampling interval.
+        this.stats = new WebRTCStats()
+        this.hostStats.reset()
+    }
+
     async getStats(): Promise<Record<string, StatValue>> {
-        // See also https://rtcstats.com/kb/webrtc-stats-reference-page
-
-        const out: Record<string, StatValue> = {}
-
-        // Control Stream
-        // TODO
-
-        const stats = await this.peer.getStats()
-
-        let selectedCandidatePairId = null
-
-        for (const [_key, value] of stats) {
-            console.debug(value)
-
-            if ("type" in value && value.type == "transport") {
-                if ("selectedCandidatePairId" in value) {
-                    selectedCandidatePairId = value.selectedCandidatePairId
-                }
-            }
-
-            // Video Stream
-            if ("type" in value && "kind" in value
-                && value.type == "inbound-rtp" && value.kind == "video"
-            ) {
-                out.resolution = `Width: ${value?.frameWidth}, Height: ${value?.frameHeight}`
-
-                // Frames
-                out.framesDecoded = value?.framesDecoded
-                out.framesDropped = value?.framesDropped
-                out.keyFramesDecoded = value?.keyFramesDecoded
-
-                // Packets / Transmission
-                out.networkJitterMs = value.jitter * 1000.0
-
-                out.packetsLost = value?.packetsLost
-                out.packetsReceived = value?.packetsReceived
-
-                out.nackCount = value?.nackCount
-                out.pliCount = value?.pliCount
-
-                out.fecPacketsReceived = value?.fecPacketsReceived
-
-                // Processing of the packets / Decoding
-                if ("totalDecodeTime" in value && "framesDecoded" in value) {
-                    out.decodeTimePerFrameMs = (value.totalDecodeTime - this.lastTotalDecodeTime) / (value.framesDecoded - this.lastFramesDecoded) * 1000.0
-
-                    this.lastTotalDecodeTime = value.totalDecodeTime
-                }
-                if ("totalProcessingDelay" in value && "framesDecoded" in value) {
-                    out.totalProcessingDelayPerFrameMs = (value.totalProcessingDelay - this.lastTotalProcessingDelay) / (value.framesDecoded - this.lastFramesDecoded) * 1000.0
-
-                    this.lastTotalProcessingDelay = value.totalProcessingDelay
-                }
-                this.lastFramesDecoded = value.framesDecoded
-
-                out.currentFps = value?.framesPerSecond
-
-
-            }
-            if ("type" in value && "mimeType" in value && typeof value.mimeType == "string"
-                && value.type == "codec" && value.mimeType.startsWith("video/")
-            ) {
-                out.codec = value.mimeType.substring(6)
-                out.codecSdpFmtpLine = value?.sdpFmtpLine
-            }
-
-            // Audio Stream
-        }
-
-        for (const [_key, value] of stats) {
-            // ICE Candidate
-            if ("type" in value && value.type == "candidate-pair"
-                && value.id == selectedCandidatePairId
-            ) {
-                out.networkRttMs = value.currentRoundTripTime * 1000.0
-            }
-        }
-
-        return out
+        const stats = this.stats
+        const host = this.hostStats.sample(this.peer)
+        return { ...host, ...stats.sample(await this.peer.getStats()) }
     }
 }
 
@@ -768,7 +641,7 @@ class WebRtcControlStream implements IControlStream {
 
     private boundSendBatchedInputs = this.sendBatchedInputs.bind(this)
     private sendBatchedInputs() {
-        if (this.channel?.readyState == "closed") {
+        if (this.mouse.readyState == "closed" || this.channel?.readyState == "closed") {
             return
         }
         globalObject().requestAnimationFrame(this.boundSendBatchedInputs)

@@ -56,6 +56,8 @@ pub struct StorageUserAdd {
 pub struct StorageUserModify {
     pub role_id: Option<RoleId>,
     pub password: Option<Option<StoragePassword>>,
+    /// Account verified at login, only for an automatic upgrade of the same password.
+    pub rehash_from: Option<Arc<StorageUser>>,
     pub client_unique_id: Option<String>,
 }
 
@@ -201,9 +203,10 @@ pub trait Storage {
     async fn set_default_user(&self, user_id: Option<UserId>) -> Result<(), AppError>;
 
     // -- Session Tokens --
+    /// Compare the verified password and role atomically with session insertion.
     async fn create_session_token(
         &self,
-        user_id: UserId,
+        login: &StorageUser,
         expires_after: Duration,
     ) -> Result<SessionToken, AppError>;
     async fn remove_session_token(&self, session: SessionToken) -> Result<(), AppError>;

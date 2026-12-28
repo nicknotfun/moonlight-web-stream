@@ -102,7 +102,7 @@ pub enum AppError {
     Io(#[from] io::Error),
     #[error("moonlight error: {0}")]
     Moonlight(#[from] MoonlightError),
-    #[error("failed to parse the given sdp: {0}")]
+    #[error("failed to parse SDP")]
     WebRTCSdp(#[from] moonlight_common::webrtc::sdp::ParserError),
     #[error("webrtc: {0}")]
     WebRTC(#[from] webrtc::error::Error),
@@ -152,8 +152,9 @@ impl ResponseError for AppError {
             Self::PasswordEmpty => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::UserNameEmpty => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::BadRequest => HttpResponse::new(StatusCode::BAD_REQUEST),
-            Self::WebRTCSdp(error) => HttpResponse::new(StatusCode::BAD_REQUEST)
-                .set_body(BoxBody::new(format!("{error}"))),
+            Self::WebRTCSdp(_) => {
+                HttpResponse::new(StatusCode::BAD_REQUEST).set_body(BoxBody::new("invalid SDP"))
+            }
             Self::Moonlight(MoonlightError::StatusCode { code, reason }) => {
                 HttpResponse::BadGateway().json(HostError {
                     code: *code,
@@ -291,7 +292,7 @@ impl App {
                 {
                     Ok(_) => {}
                     Err(err) => {
-                        warn!("failed to move global host to new user {user_id:?}: {err}");
+                        warn!("failed to move global host to new user: {err}");
                     }
                 }
             }
@@ -314,14 +315,16 @@ impl App {
             return Err(AppError::UserNameEmpty);
         }
 
-        let user = self.inner.storage.add_user(user).await?;
+        let user = Arc::new(self.inner.storage.add_user(user).await?);
 
         Ok(AuthenticatedUser {
             inner: User {
                 app: self.new_ref(),
                 id: user.id,
-                cache_storage: Some(user.into()),
+                cache_storage: Some(user.clone()),
             },
+            // The first-login path issues a session for the newly created account.
+            login: user.password.is_some().then_some(user),
         })
     }
 
@@ -380,7 +383,7 @@ impl App {
 
                         let role = self.default_role().await?;
 
-                        info!("Adding new user {username:?} from proxy.");
+                        info!("Adding new user from proxy.");
 
                         let user = self
                             .add_user_no_auth(StorageUserAdd {
@@ -467,6 +470,7 @@ impl App {
                 id: user_id,
                 cache_storage: user.map(Into::into),
             },
+            login: None,
         })
     }
 
@@ -555,7 +559,7 @@ impl App {
                     })
                     .await?;
 
-                info!("Added admin role: {role:?}");
+                info!("Added admin role");
 
                 Ok(role)
             }
@@ -592,7 +596,7 @@ impl App {
                             })
                             .await?;
 
-                        info!("Added user role: {role:?}");
+                        info!("Added user role");
 
                         Ok(role)
                     }
@@ -684,7 +688,7 @@ impl App {
             Either::Left(user_id) => match self.user_by_id(user_id).await {
                 Ok(user) => user,
                 Err(AppError::UserNotFound) => {
-                    error!("the default user {user_id:?} was not found!");
+                    error!("the default user was not found!");
                     return Err(AppError::DefaultUserNotFound);
                 }
                 Err(err) => return Err(err),

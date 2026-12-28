@@ -8,11 +8,16 @@ use crate::api::{
     },
     stream::{
         PACKET_SIZE, apply_role_restrictions,
+        session::StreamSession,
         web_socket::delay_controller::{DelayController, DelayState},
     },
 };
-use actix_web::{Error, HttpRequest, HttpResponse, get, rt::spawn, web::Payload};
-use actix_ws::{Message, MessageStream};
+use actix_web::{
+    Error, HttpRequest, HttpResponse, get,
+    rt::spawn,
+    web::{Data, Payload},
+};
+use actix_ws::{CloseCode, Message, MessageStream};
 use bytes::Bytes;
 use moonlight_common::{
     proto::stream::{
@@ -35,13 +40,13 @@ use moonlight_common::{
 use tokio::{
     select,
     sync::mpsc::{UnboundedSender, unbounded_channel},
-    time::{Instant, interval, sleep},
+    time::{Instant, interval, sleep, timeout},
 };
 use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, warn};
 
 use crate::{
     api::stream::create_control_packet_config,
-    app::{AppError, host::HostId, user::AuthenticatedUser},
+    app::{App, AppError, auth::UserAuth, host::HostId, user::AuthenticatedUser},
 };
 
 /// Queue delay below which the client has caught up and video is sent again.
@@ -65,9 +70,11 @@ enum WsData {
 }
 
 #[get("/host/stream/web_socket")]
-#[instrument(skip(user, req, body_stream), fields(user = %user.id()))]
+#[instrument(skip_all)]
 pub async fn web_socket_stream(
+    app: Data<App>,
     mut user: AuthenticatedUser,
+    auth: UserAuth,
     req: HttpRequest,
     body_stream: Payload,
 ) -> Result<HttpResponse, Error> {
@@ -83,10 +90,12 @@ pub async fn web_socket_stream(
 
     // upgrade connection to web socket connection
     let (res, mut ws_sender, ws_receiver) = actix_ws::handle(&req, body_stream)?;
+    let session = StreamSession::new(app, auth, user.id());
+    let socket = ws_sender.clone();
 
     // Create custom send task
     let (mut ws_channel_sender, mut ws_channel_receiver) = unbounded_channel();
-    spawn(
+    let writer = spawn(
         async move {
             while let Some(data) = ws_channel_receiver.recv().await {
                 match data {
@@ -115,13 +124,29 @@ pub async fn web_socket_stream(
 
     spawn(
         async move {
-            match handle_ws(user, &mut ws_channel_sender, ws_receiver).await {
+            let close_on_revoke = async move {
+                // Discard any pending media, even if the writer is backpressured.
+                writer.abort();
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    socket.close(Some(CloseCode::Policy.into())),
+                )
+                .await;
+            };
+            match handle_ws(
+                user,
+                &mut ws_channel_sender,
+                ws_receiver,
+                session,
+                close_on_revoke,
+            )
+            .await
+            {
                 Ok(_) => {}
                 Err(err) => {
-                    error!(error = %err, "stream failed");
-
-                    if let AppError::Moonlight(MoonlightError::StatusCode { code, reason }) = err
-                        && !send_ws_message(
+                    if let AppError::Moonlight(MoonlightError::StatusCode { code, reason }) = err {
+                        error!(code, "host rejected web socket stream");
+                        if !send_ws_message(
                             &mut ws_channel_sender,
                             WebSocketClientboundMessage::HostError(HostError {
                                 code,
@@ -131,9 +156,11 @@ pub async fn web_socket_stream(
                                     Some(reason)
                                 },
                             }),
-                        )
-                    {
-                        debug!("failed to send error back to client");
+                        ) {
+                            debug!("failed to send error back to client");
+                        }
+                    } else {
+                        error!("web socket stream failed");
                     }
                 }
             }
@@ -148,6 +175,8 @@ async fn handle_ws(
     mut user: AuthenticatedUser,
     ws_sender: &mut UnboundedSender<WsData>,
     mut ws_receiver: MessageStream,
+    session: StreamSession,
+    close_on_revoke: impl Future<Output = ()>,
 ) -> Result<(), AppError> {
     let control_config = create_control_packet_config();
 
@@ -166,10 +195,10 @@ async fn handle_ws(
     };
 
     // Deserialize message
-    let stream_request = match stream_request.expect("stream request") {
+    let stream_request = match stream_request.ok_or(AppError::StreamClosed)? {
         Ok(Message::Text(text)) => text,
-        Ok(message) => {
-            error!(message = ?message, "web socket received unexpected start message");
+        Ok(_) => {
+            error!("web socket received unexpected start message");
             return Err(AppError::StreamClosed);
         }
         Err(err) => {
@@ -180,12 +209,16 @@ async fn handle_ws(
     let stream_request = match serde_json::from_str::<WebSocketServerboundMessage>(&stream_request)
     {
         Ok(WebSocketServerboundMessage::Request(request)) => request,
-        Ok(message) => {
-            error!(message = ?message, "expected web socket stream request but got another message");
+        Ok(_) => {
+            error!("expected web socket stream request but got another message");
             return Err(AppError::StreamClosed);
         }
         Err(err) => {
-            error!(error = %err, "failed to deserialize json");
+            error!(
+                line = err.line(),
+                column = err.column(),
+                "failed to deserialize stream request"
+            );
             return Err(AppError::StreamClosed);
         }
     };
@@ -218,7 +251,10 @@ async fn handle_ws(
         fps_x100: stream_request.fps * 100,
         bitrate: stream_request.bitrate,
         packet_size: PACKET_SIZE,
-        encryption_flags: EncryptionFlags::AUDIO | EncryptionFlags::FOUNDATION_MICROPHONE,
+        // A dedicated relay may reach Sunshine across a separate network.
+        encryption_flags: EncryptionFlags::VIDEO
+            | EncryptionFlags::AUDIO
+            | EncryptionFlags::FOUNDATION_MICROPHONE,
         streaming_remotely: StreamingConfig::Auto,
         sops: true,
         hdr: stream_request.hdr,
@@ -258,10 +294,19 @@ async fn handle_ws(
         info.server_codec_mode_support,
     )?;
 
-    info!(settings = ?settings, "starting stream");
+    info!(
+        width = settings.width,
+        height = settings.height,
+        fps = settings.fps,
+        "starting stream"
+    );
 
     // start stream
-    let stream = client
+    if !session.valid().await {
+        close_on_revoke.await;
+        return Ok(());
+    }
+    let mut stream = client
         .start_stream(settings, VideoCapabilities::default(), app_id)
         .await?;
 
@@ -281,7 +326,7 @@ async fn handle_ws(
         audio_mapping: audio_setup.mapping,
         app_name: app_title,
     });
-    info!(response = ?response, "sending response to client");
+    info!("sending response to client");
 
     // send response
     if !send_ws_message(ws_sender, response) {
@@ -290,8 +335,21 @@ async fn handle_ws(
     }
 
     // main loop
-    if let Err(err) = ws_loop(ws_sender, ws_receiver, stream, control_config).await {
-        error!(error = %err, "web socket main loop errored, closing stream");
+    select! {
+        biased;
+        _ = session.revoked() => {
+            let _ = stream.disconnect();
+            // Drive only the host's shutdown. Do not forward more input or media.
+            let drain = async {
+                while stream.is_alive() && stream.drive().await.is_ok() {}
+            };
+            let _ = tokio::join!(biased; close_on_revoke, timeout(Duration::from_secs(2), drain));
+        }
+        result = ws_loop(ws_sender, ws_receiver, &mut stream, control_config) => {
+            if let Err(err) = result {
+                error!(error = %err, "web socket main loop errored, closing stream");
+            }
+        }
     }
 
     Ok(())
@@ -300,7 +358,7 @@ async fn handle_ws(
 async fn ws_loop(
     ws_sender: &mut UnboundedSender<WsData>,
     mut ws_receiver: MessageStream,
-    mut stream: MoonlightStream,
+    stream: &mut MoonlightStream,
     control_config: ControlPacketConfig,
 ) -> Result<(), AppError> {
     let mut relay_stats_ticker = pin!(interval(Duration::from_secs(1)));
@@ -449,7 +507,7 @@ async fn ws_loop(
                         buffer.truncate(1 + packet_len);
 
                         if ws_sender.send(WsData::Bytes(buffer.into())).is_err() {
-                            warn!(packet = ?packet, "failed to relay control packet");
+                            warn!("failed to relay control packet");
                         }
                     }
                     _ => {}
@@ -501,7 +559,7 @@ async fn ws_loop(
                                 &control_config,
                                 &message[1..],
                             ) else {
-                                warn!(message = ?message, "received unknown control packet");
+                                warn!("received unknown control packet");
                                 continue;
                             };
 
@@ -514,7 +572,7 @@ async fn ws_loop(
                         let message = match serde_json::from_str::<WebSocketServerboundMessage>(&text) {
                             Ok(value) => value,
                             Err(err) => {
-                                warn!(error = %err, "failed to deserialize serverbound web socket message");
+                                warn!(line = err.line(), column = err.column(), "failed to deserialize serverbound web socket message");
                                 continue;
                             }
                         };
@@ -550,8 +608,6 @@ fn send_ws_message(
     sender: &mut UnboundedSender<WsData>,
     message: WebSocketClientboundMessage,
 ) -> bool {
-    trace!(message = ?message, "sending text message to client");
-
     let text = match serde_json::to_string(&message) {
         Ok(value) => value,
         Err(err) => {

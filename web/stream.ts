@@ -15,7 +15,8 @@ import { InfoEvent, Stream, StreamCapabilities } from "./stream/index"
 import { defaultStreamInputConfig, MouseMode, ScreenKeyboardSetVisibleEvent, StreamInputConfig } from "./stream/input"
 import { emptyKeyModifiers } from "./stream/keyboard"
 import { LogMessageType } from "./stream/log"
-import { streamStatsToText } from "./stream/stats"
+import { renderStats } from "./stream/stats_view"
+import statsStyle from "./styles/stats.css"
 import "./styles/index"
 import { LogLevel, uniffiInitAsync, Logger as UniffiLogger, setLogger as uniffiSetLogger } from "./uniffi/entry"
 import { NativeScreenKeyboard } from "./keyboard/native_keyboard"
@@ -91,7 +92,7 @@ async function startApp() {
             }
         }
     }
-    uniffiSetLogger(new CustomUniffiLogger(), LogLevel.Debug)
+    uniffiSetLogger(new CustomUniffiLogger(), LogLevel.Warn)
 
     // Start and Mount App
     const app = new ViewerApp(api, hostId, appId, bootstrapRole.role, parseSettingsFromQuery(queryParams))
@@ -210,23 +211,12 @@ class ViewerApp implements Component {
         setSidebar(this.sidebar)
 
         // Configure stats element
+        statsStyle.use()
         this.statsDiv.hidden = true
         this.statsDiv.classList.add("video-stats")
         this.localTouchCursorDiv.hidden = true
         this.localTouchCursorDiv.classList.add("local-touch-cursor")
 
-        setInterval(() => {
-            // Update stats display every 100ms
-            const stats = this.getStream()?.getStats()
-            if (stats && stats.isEnabled()) {
-                this.statsDiv.hidden = false
-
-                const text = streamStatsToText(stats.getCurrentStats())
-                this.statsDiv.innerText = text
-            } else {
-                this.statsDiv.hidden = true
-            }
-        }, 100)
         this.div.appendChild(this.statsDiv)
         this.div.appendChild(this.localTouchCursorDiv)
 
@@ -250,6 +240,7 @@ class ViewerApp implements Component {
         this.toggleFullscreenWithKeybind = settings.toggleFullscreenWithKeybind
 
         this.stream = new Stream(this.api, hostId, appId, settings, [browserWidth, browserHeight], bootstrapRole.permissions)
+        this.stream.getStats().onUpdate = data => renderStats(this.statsDiv, data)
         this.startStream(settings)
 
         // Configure input
@@ -412,11 +403,14 @@ class ViewerApp implements Component {
     }
 
     private onScreenKeyboardSetVisible(event: ScreenKeyboardSetVisibleEvent) {
-        console.info(event.detail)
         const screenKeyboard = this.screenKeyboard
 
         const newShown = event.detail.visible
         screenKeyboard.setVisible(newShown)
+    }
+
+    showStatsDetails(show: boolean) {
+        this.statsDiv.classList.toggle("stats-expanded", show)
     }
 
     // Input
@@ -434,7 +428,6 @@ class ViewerApp implements Component {
     onKeyDown(event: KeyboardEvent) {
         this.onUserInteraction()
 
-        console.debug(event)
         if (event.shiftKey && event.ctrlKey && event.code == "KeyV") {
             // We are likely pasting -> don't send keys
         } else if (event.code == "F11") {
@@ -957,7 +950,6 @@ class ConnectionInfoModal implements Modal<void> {
     private debugLog(line: string) {
         this.debugDetail += `${line}\n`
         this.debugDetailDisplay.innerText = this.debugDetail
-        console.info(`[Stream]: ${line}`)
     }
 
     onInfo(event: InfoEvent) {
@@ -1084,11 +1076,26 @@ class ViewerSidebar implements Component, Sidebar, ScreenKeyboardListener {
         this.buttonDiv.appendChild(this.fullscreenButton)
 
         // Stats
+        const details = document.createElement("button")
+        details.className = "stats-details-button"
+        details.innerText = I.stream.statsDetails
+        details.hidden = true
+        details.setAttribute("aria-pressed", "false")
+        details.addEventListener("click", () => {
+            const expanded = details.getAttribute("aria-pressed") !== "true"
+            this.app.showStatsDetails(expanded)
+            details.setAttribute("aria-pressed", String(expanded))
+        })
+        this.div.appendChild(details)
+
         this.statsButton.innerText = I.stream.stats
+        this.statsButton.setAttribute("aria-pressed", "false")
         this.statsButton.addEventListener("click", () => {
             const stats = this.app.getStream()?.getStats()
             if (stats) {
                 stats.toggle()
+                details.hidden = !stats.isEnabled()
+                this.statsButton.setAttribute("aria-pressed", String(stats.isEnabled()))
             }
         })
         this.buttonDiv.appendChild(this.statsButton)

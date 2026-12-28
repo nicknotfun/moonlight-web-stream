@@ -147,7 +147,7 @@ export class Stream implements Component {
         this.input = new StreamInput(streamInputConfig)
 
         // Stream Stats
-        this.stats = new StreamStats(this.logger)
+        this.stats = new StreamStats()
 
         this.startConnection()
     }
@@ -182,6 +182,7 @@ export class Stream implements Component {
             shutdownReason = await this.tryWebSocketTransport()
         }
 
+        this.stats.setTransport(null)
         if (shutdownReason == "disconnect") {
             return
         }
@@ -238,19 +239,17 @@ export class Stream implements Component {
 
         this.debugLog("Trying WebRTC transport")
 
-        // Get configuration
-        const config = await apiWebRTCConfiguration(this.api)
+        const options = await this.createTransportOptions()
+        if (!options) return "failednoconnect"
 
-        this.debugLog("Received WebRTC Config, Creating Transport")
-
-        // Create transport
-        const transport = new WebRTCTransport(
-            this.api,
-            {
-                iceServers: config.iceServers,
-            },
-            this.logger
-        )
+        let transport: WebRTCTransport
+        try {
+            const config = await apiWebRTCConfiguration(this.api)
+            transport = new WebRTCTransport(this.api, config, this.logger)
+        } catch {
+            this.debugLog("Failed to initialize WebRTC", { type: "ifErrorDescription" })
+            return "failednoconnect"
+        }
         transport.controlStream.onreceive = this.boundReceivePacket
 
         const onConnect = new Promise<TransportConnectData>(resolve => {
@@ -259,11 +258,6 @@ export class Stream implements Component {
         const onClose = new Promise<TransportShutdown>(resolve => {
             transport.onclose = resolve
         })
-
-        const options = await this.createTransportOptions()
-        if (!options) {
-            return "failednoconnect"
-        }
 
         try {
             // Create offer
@@ -276,8 +270,8 @@ export class Stream implements Component {
 
             // Apply answer
             await transport.setAnswer(answer)
-        } catch (error) {
-            this.debugLog(`failed to connect using webrtc because ${error}`, { type: "ifErrorDescription" })
+        } catch {
+            this.debugLog("Failed to negotiate WebRTC", { type: "ifErrorDescription" })
 
             await transport.close()
             return "failednoconnect"
@@ -303,14 +297,11 @@ export class Stream implements Component {
             return connectData
         }
 
-        // -- Connection successful
-        await this.onConnect(connectData)
-
-        return await onClose
+        return this.runConnected(transport, connectData, onClose)
     }
     private async tryWebSocketTransport(): Promise<TransportShutdown | null> {
         if (!this.permissions.allow_transport_websockets) {
-            this.debugLog("Not trying WebSocket transport becaues permissions disallow it")
+            this.debugLog("Not trying WebSocket transport because permissions disallow it")
             return null
         }
 
@@ -321,7 +312,13 @@ export class Stream implements Component {
             return null
         }
 
-        const transport = new WebSocketTransport(this.api, this.logger)
+        let transport: WebSocketTransport
+        try {
+            transport = new WebSocketTransport(this.api, this.logger)
+        } catch {
+            this.debugLog("Failed to initialize WebSocket", { type: "ifErrorDescription" })
+            return "failednoconnect"
+        }
 
         // Add listeners
         transport.controlStream.onreceive = this.boundReceivePacket
@@ -333,8 +330,13 @@ export class Stream implements Component {
             transport.onclose = resolve
         })
 
-        // Start stream
-        await transport.startStream(options)
+        try {
+            await transport.startStream(options)
+        } catch {
+            this.debugLog("Failed to open WebSocket", { type: "ifErrorDescription" })
+            await transport.close()
+            return "failednoconnect"
+        }
 
         this.setTransport(transport)
 
@@ -350,10 +352,18 @@ export class Stream implements Component {
             return connectData
         }
 
-        // -- Connection successful
-        this.onConnect(connectData)
+        return this.runConnected(transport, connectData, onClose)
+    }
 
-        return await onClose
+    private async runConnected(transport: Transport, connectData: TransportConnectData, onClose: Promise<TransportShutdown>): Promise<TransportShutdown> {
+        try {
+            await this.onConnect(connectData)
+        } catch {
+            this.debugLog("Failed to initialize stream playback", { type: "fatalDescription" })
+            await transport.close()
+            return "failed"
+        }
+        return onClose
     }
 
     private async onConnect(connectData: TransportConnectData) {
@@ -563,6 +573,8 @@ export class Stream implements Component {
 
     async stop(): Promise<boolean> {
         // Stop transport
+        this.stats.setEnabled(false)
+        this.stats.setTransport(null)
         await this.transport?.close()
         this.transport = null
 

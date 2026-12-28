@@ -1,7 +1,6 @@
 use crate::{api::bindings::RtcIceServer, config::WebRtcConfig};
-use log::error;
 use tokio::process::Command;
-use tracing::debug;
+use tracing::{debug, error};
 
 use crate::app::{App, AppError};
 
@@ -22,34 +21,32 @@ async fn load_dynamic_ice_servers(config: &WebRtcConfig) -> Vec<RtcIceServer> {
         return vec![];
     };
 
-    debug!(script = script_command, "running WebRTC ice server script");
+    debug!("running WebRTC ICE server script");
 
     let mut script = Command::new(script_command);
 
     let output = match script.output().await {
         Ok(value) => value,
         Err(err) => {
-            error!("failed to run WebRTC ice server script: {err}");
+            error!(kind = ?err.kind(), "failed to run WebRTC ICE server script");
             return vec![];
         }
     };
 
+    // Both the script output and parse error text can contain TURN credentials.
     if !matches!(output.status.code(), None | Some(0)) {
-        error!(
-            "WebRTC ice server script has a non zero exit code: {}",
-            output.status
-        );
-
-        if let Ok(error) = String::from_utf8(output.stdout) {
-            error!("WebRTC ice server script error:\n{error}");
-        }
+        error!(status = %output.status, "WebRTC ICE server script failed");
         return vec![];
     }
 
     let json: Vec<RtcIceServer> = match serde_json::from_slice(&output.stdout) {
         Ok(value) => value,
         Err(err) => {
-            error!("failed to deserialize WebRTC ice server script output: {err}");
+            error!(
+                line = err.line(),
+                column = err.column(),
+                "invalid WebRTC ICE server script output"
+            );
             return vec![];
         }
     };

@@ -33,9 +33,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Update version and Tag
+        env:
+          RAW_VERSION: ${{ inputs.version }}
+          RELEASE_BRANCH: ${{ inputs.branch }}
         run: |
-          RAW_VERSION=${{ github.event.inputs.version }}
           VERSION=${RAW_VERSION#v}
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
+          git check-ref-format --branch "$RELEASE_BRANCH"
 
           sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace
@@ -46,7 +50,7 @@ jobs:
           git add Cargo.toml Cargo.lock
           git commit -m "chore: bump version to $VERSION"
 
-          git push origin ${{ github.event.inputs.branch }}
+          git push origin "HEAD:refs/heads/$RELEASE_BRANCH"
 
           NEW_TAG="v$VERSION"
           git tag $NEW_TAG

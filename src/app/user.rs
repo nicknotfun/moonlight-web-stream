@@ -167,25 +167,34 @@ impl User {
 
     pub async fn authenticate(mut self, auth: &UserAuth) -> Result<AuthenticatedUser, AppError> {
         match auth {
-            UserAuth::None if self.is_default_user().await? => {
-                Ok(AuthenticatedUser { inner: self })
-            }
+            UserAuth::None if self.is_default_user().await? => Ok(AuthenticatedUser {
+                inner: self,
+                login: None,
+            }),
             UserAuth::UserPassword { username, password } => {
-                let storage = self.storage_user().await?;
+                let mut login = self.storage_user().await?;
 
-                if username.as_str() != storage.name.as_str() {
+                if username.as_str() != login.name.as_str() {
                     return Err(AppError::Unauthorized);
                 }
 
-                if let Some(storage_password) = storage.password.as_ref()
+                if let Some(storage_password) = login.password.as_ref()
                     && storage_password.verify(password)?
                 {
-                    let needs_rehash = storage_password.needs_rehash();
-                    let mut authenticated = AuthenticatedUser { inner: self };
-                    if needs_rehash {
+                    let mut authenticated = AuthenticatedUser {
+                        inner: self,
+                        login: None,
+                    };
+                    if storage_password.needs_rehash() {
                         let rehashed = StoragePassword::new(password)?;
-                        authenticated.set_password(rehashed).await?;
+                        authenticated
+                            .store_password(rehashed.clone(), Some(login.clone()))
+                            .await?;
+                        // Only advance to the password we just stored. A fresh lookup
+                        // here could accept a concurrent reset or role change.
+                        Arc::make_mut(&mut login).password = Some(rehashed);
                     }
+                    authenticated.login = Some(login);
                     Ok(authenticated)
                 } else {
                     Err(AppError::CredentialsWrong)
@@ -202,7 +211,10 @@ impl User {
 
                 self.cache_storage = self.cache_storage.or(user.map(Arc::new));
 
-                Ok(AuthenticatedUser { inner: self })
+                Ok(AuthenticatedUser {
+                    inner: self,
+                    login: None,
+                })
             }
             UserAuth::ForwardedHeaders { username } => {
                 let app = self.app.access()?;
@@ -223,7 +235,10 @@ impl User {
                 };
 
                 if user_matches {
-                    Ok(AuthenticatedUser { inner: self })
+                    Ok(AuthenticatedUser {
+                        inner: self,
+                        login: None,
+                    })
                 } else {
                     Err(AppError::Forbidden)
                 }
@@ -236,6 +251,8 @@ impl User {
 #[derive(Clone)]
 pub struct AuthenticatedUser {
     pub(super) inner: User,
+    // Keep the verified login separate from the refreshable user cache.
+    pub(super) login: Option<Arc<StorageUser>>,
 }
 
 impl Deref for AuthenticatedUser {
@@ -257,6 +274,14 @@ impl AuthenticatedUser {
     }
 
     pub async fn set_password(&mut self, password: StoragePassword) -> Result<(), AppError> {
+        self.store_password(password, None).await
+    }
+
+    async fn store_password(
+        &mut self,
+        password: StoragePassword,
+        rehash_from: Option<Arc<StorageUser>>,
+    ) -> Result<(), AppError> {
         let app = self.app.access()?;
 
         self.cache_storage = None;
@@ -266,6 +291,7 @@ impl AuthenticatedUser {
                 self.id,
                 StorageUserModify {
                     password: Some(Some(password)),
+                    rehash_from,
                     ..Default::default()
                 },
             )
@@ -276,13 +302,8 @@ impl AuthenticatedUser {
 
     pub async fn new_session(&self, expiration: Duration) -> Result<SessionToken, AppError> {
         let app = self.app.access()?;
-
-        let token = app
-            .storage
-            .create_session_token(self.id, expiration)
-            .await?;
-
-        Ok(token)
+        let login = self.login.as_deref().ok_or(AppError::Unauthorized)?;
+        app.storage.create_session_token(login, expiration).await
     }
 
     pub async fn host_unique_id(&mut self) -> Result<String, AppError> {

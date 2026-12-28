@@ -3,7 +3,7 @@ import { showNotification } from "./component/notification"
 import { showMessage, showModal } from "./component/modal/index"
 import { ApiUserPasswordPrompt } from "./component/modal/login"
 import { buildUrl } from "./config_"
-import { WebRtcLinkHeader_Tags, webrtcLinkHeaderParse } from "./uniffi/moonlight_common_bindings"
+import { streamLocation } from "./stream/transport/signaling"
 
 // IMPORTANT: this should be a bit bigger than the moonlight-common reqwest backend timeout if some hosts are offline!
 const API_TIMEOUT = 12000
@@ -71,7 +71,6 @@ export async function tryLogin(): Promise<Api | null> {
     }
 }
 
-const OPTIONS = "OPTIONS"
 const GET = "GET"
 const PUT = "PUT"
 const POST = "POST"
@@ -153,7 +152,8 @@ function buildRequest(api: Api, endpoint: string, method: string, init?: ApiFetc
         method: method,
         headers,
         body,
-        credentials: "include",
+        credentials: "same-origin",
+        redirect: "error",
         cache,
     }
 
@@ -178,32 +178,24 @@ export class FetchError extends Error {
     static create(type: "unknown", endpoint: string, method: string, error: Error): Promise<FetchError>
 
     static async create(type: "timeout" | "failed" | "unknown", endpoint: string, method: string, responseOrError?: Response | any): Promise<FetchError> {
-        if (type == "timeout") {
-            return new FetchError(`failed to fetch ${method} at ${endpoint} because of timeout`)
-        } else if (type == "failed") {
-            const response = responseOrError as Response
-            const text = await response.text()
-
-            // 502 == BadGateway
-            // Is used when the host responds with an error
-            // -> Check for the error message and format it nicer
-            if (response.status == 502) {
-                try {
-                    const hostError = JSON.parse(text) as HostError
-
-                    return new FetchError(`failed to fetch ${method} at ${endpoint}: host error ${hostError.code}${hostError.reason ? `: ${hostError.reason}` : ""}`, response)
-                } catch (err) {
-                    console.info("check for host error failed", err)
+        // Do not echo gateway pages, raw response bodies or session URLs into
+        // browser notifications. The caller can still inspect the HTTP status.
+        const operation = endpoint.includes("/host/stream/") ? "stream" : "API"
+        const message = `${operation} ${method} failed`
+        if (type === "timeout") return new FetchError(message + " (timeout)")
+        if (type === "unknown") return new FetchError(message + " (network)")
+        const response = responseOrError as Response
+        if (response.status === 502 && response.headers.get("Content-Type")?.startsWith("application/json")) {
+            try {
+                const error = await response.json() as HostError
+                if (Number.isSafeInteger(error.code)) {
+                    return new FetchError(message + " (host code " + error.code + ")", response)
                 }
+            } catch {
+                // An intermediary may return a different error format.
             }
-
-            return new FetchError(`failed to fetch ${method} at ${endpoint} with ${response?.status}${response.statusText ? `(${response.statusText})` : ""} ${text ? `and response ${text}` : ""}`, response)
-        } else if (type == "unknown") {
-            const error = responseOrError as Error
-            return new FetchError(`failed to fetch ${method} at ${endpoint} because of ${error}`)
         }
-
-        throw "invalid fetch error type"
+        return new FetchError(message + " (HTTP " + response.status + ")", response)
     }
 
     getResponse(): Response | null {
@@ -518,47 +510,22 @@ export type WebRTCConfiguration = {
 }
 
 export async function apiWebRTCConfiguration(api: Api): Promise<WebRTCConfiguration> {
-    const ENDPOINT = "/host/stream/webrtc"
-
-    const [url, request] = buildRequest(api, ENDPOINT, OPTIONS)
-
-    let response
-    try {
-        response = await fetch(url, request)
-    } catch (e: any) {
-        throw await FetchError.create("unknown", ENDPOINT, OPTIONS, e)
-    }
-
-    const iceServers: Array<RTCIceServer> = []
-
-    const rawLinks = response.headers.get("Link")
-    if (rawLinks) {
-        const links = webrtcLinkHeaderParse(rawLinks)
-        for (const link of links) {
-            if (link.tag == WebRtcLinkHeader_Tags.IceServer) {
-                iceServers.push({
-                    urls: link.inner.url,
-                    username: link.inner.username,
-                    credential: link.inner.credential,
-                })
-            }
-        }
-    }
-
-    return {
-        iceServers
-    }
+    const config = await fetchApi(api, "/host/stream/webrtc", GET)
+    if (!Array.isArray(config?.iceServers)) throw new Error("Invalid WebRTC configuration")
+    return { iceServers: config.iceServers }
 }
 
 export type WebRTCAnswer = {
     answerSdp: string,
-    location: string | null,
+    location: string,
 }
 
 export async function apiWebRTCOffer(api: Api, offerSdp: string): Promise<WebRTCAnswer> {
     const ENDPOINT = "/host/stream/webrtc"
 
     const [url, request] = buildRequest(api, ENDPOINT, POST, { sdp: offerSdp })
+    // Host startup and ICE gathering may take longer than a regular API call.
+    request.signal = AbortSignal.timeout(30000)
 
     let response
     try {
@@ -575,13 +542,7 @@ export async function apiWebRTCOffer(api: Api, offerSdp: string): Promise<WebRTC
     // Get sdp
     const answerSdp = await response.text()
 
-    // get location, if set
-    let location = null
-    for (const [name, value] of response.headers) {
-        if (name.trim().toLowerCase() == "location") {
-            location = value
-        }
-    }
+    const location = streamLocation(url, response.headers.get("Location"))
 
     return {
         answerSdp,

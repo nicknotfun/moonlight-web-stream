@@ -9,6 +9,7 @@ use std::{
 use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::future::join_all;
+use subtle::ConstantTimeEq;
 use tokio::{
     fs,
     io::AsyncWriteExt,
@@ -46,6 +47,8 @@ use crate::{
 };
 
 mod serde_helpers;
+#[cfg(test)]
+pub(crate) mod session_tests;
 mod versions;
 
 pub struct JsonStorage {
@@ -256,32 +259,73 @@ impl JsonStorage {
     }
 }
 
-/// Write the storage file as private (no other user can access it) on platforms where it is possible.
+/// Keep the previous snapshot intact until its replacement is durable.
+#[cfg(unix)]
 async fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true);
+    use std::{io::Error, os::unix::fs::PermissionsExt, path::Path};
 
-    #[cfg(unix)]
-    options.mode(0o600);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = fs::File::open(parent).await?;
+    let mut nonce = [0; 16];
+    random_bytes(&mut nonce).map_err(|_| Error::other("failed to generate storage filename"))?;
+    let temporary = parent.join(format!(".moonlight-{}.tmp", hex::encode(nonce)));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .await?;
 
-    let mut file = options.open(path).await?;
-
-    #[cfg(unix)]
-    {
-        // Overwrite Permissions for older files not generated with strict permissions
-        use std::os::unix::fs::PermissionsExt;
+    let result = async {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .await?;
+        file.write_all(text.as_bytes()).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+
+        // Check the entry itself just before publishing. As with all storage
+        // operations, the parent directory must be controlled by the service.
+        match fs::symlink_metadata(path).await {
+            Ok(meta) if !meta.is_file() => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "storage path must be a regular file",
+                ));
+            }
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        fs::rename(&temporary, path).await
+    }
+    .await;
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(err);
     }
 
-    // Truncate file after setting permissions
+    match directory.sync_all().await {
+        // Some Unix filesystems do not support syncing a directory.
+        Err(err) if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[cfg(not(unix))]
+async fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(path)
+        .await?;
     file.set_len(0).await?;
-
-    file.write_all(text.as_ref()).await?;
-
-    file.flush().await?;
-
-    Ok(())
+    file.write_all(text.as_bytes()).await?;
+    file.flush().await
 }
 
 async fn file_writer(mut store_receiver: Receiver<()>, json: Arc<JsonStorage>) {
@@ -332,6 +376,17 @@ fn role_from_json(role_id: RoleId, role: &V3Role) -> StorageRole {
         },
         permissions: permissions_from_json(role.permissions.clone()),
     }
+}
+
+fn matches_login(user: &V3User, login: &StorageUser) -> bool {
+    let (Some(current), Some(verified)) = (&user.password, &login.password) else {
+        return false;
+    };
+    user.role_id == login.role_id.0
+        && user.name == login.name
+        && current.salt == verified.salt
+        && current.iterations == verified.iterations
+        && bool::from(current.hash.ct_eq(&verified.hash))
 }
 
 fn user_from_json(user_id: UserId, user: &V3User) -> StorageUser {
@@ -473,44 +528,20 @@ impl Storage for JsonStorage {
         Ok(role_from_json(role_id, &role))
     }
     async fn remove_role(&self, role_id: RoleId) -> Result<(), AppError> {
-        // Delete all users with that role
+        // Delete the role, its users and their sessions in one critical section.
         {
             let mut users = self.users.write().await;
-
-            let mut users_to_remove = vec![];
-
-            // Find all users with that role
-            for (user_id, user) in users.iter() {
-                let user = user.read().await;
-
-                if user.role_id == role_id.0 {
-                    users_to_remove.push(*user_id);
-                }
-            }
-
-            // Remove all user id's in that list
-            for user_id in users_to_remove {
-                users.remove(&user_id);
-            }
-        }
-
-        // Delete that role
-        let result = {
             let mut roles = self.roles.write().await;
+            let mut sessions = self.sessions.write().await;
 
-            let result = match roles.remove(&role_id.0) {
-                None => Err(AppError::RoleNotFound),
-                Some(_) => Ok(()),
-            };
-
-            drop(roles);
-
-            result
-        };
+            roles.remove(&role_id.0).ok_or(AppError::RoleNotFound)?;
+            users.retain(|_, user| user.get_mut().role_id != role_id.0);
+            sessions.retain(|_, session| users.contains_key(&session.user_id));
+        }
 
         self.force_write();
 
-        result
+        Ok(())
     }
     async fn list_roles(&self) -> Result<Either<Vec<RoleId>, Vec<StorageRole>>, AppError> {
         let roles = self.roles.read().await;
@@ -601,6 +632,20 @@ impl Storage for JsonStorage {
         let user_lock = users.get(&user_id.0).ok_or(AppError::UserNotFound)?;
         let mut user = user_lock.write().await;
 
+        // A login racing a password reset must never overwrite the newer hash.
+        if let Some(previous) = &modify.rehash_from
+            && (previous.id != user_id || !matches_login(&user, previous))
+        {
+            return Err(AppError::CredentialsWrong);
+        }
+        let password_changed = modify.password.is_some() && modify.rehash_from.is_none();
+        let role_changed = modify.role_id.is_some_and(|role| role.0 != user.role_id);
+        if password_changed || role_changed {
+            // Hold the user lock across revocation and the update so a new session
+            // cannot be inserted between them.
+            self.remove_all_user_session_tokens(user_id).await?;
+        }
+
         if let Some(password) = modify.password {
             user.password = password.map(|password| V2UserPassword {
                 salt: password.salt,
@@ -652,17 +697,16 @@ impl Storage for JsonStorage {
     }
     async fn remove_user(&self, user_id: UserId) -> Result<(), AppError> {
         let mut users = self.users.write().await;
+        let mut sessions = self.sessions.write().await;
+        users.remove(&user_id.0).ok_or(AppError::UserNotFound)?;
+        sessions.retain(|_, session| session.user_id != user_id.0);
 
-        let result = match users.remove(&user_id.0) {
-            None => Err(AppError::UserNotFound),
-            Some(_) => Ok(()),
-        };
-
+        drop(sessions);
         drop(users);
 
         self.force_write();
 
-        result
+        Ok(())
     }
     async fn list_users(&self) -> Result<Either<Vec<UserId>, Vec<StorageUser>>, AppError> {
         let users = self.users.read().await;
@@ -701,29 +745,31 @@ impl Storage for JsonStorage {
 
     async fn create_session_token(
         &self,
-        user_id: UserId,
+        login: &StorageUser,
         expiration: Duration,
     ) -> Result<SessionToken, AppError> {
-        let mut token;
-        {
-            let sessions = self.sessions.read().await;
-
-            loop {
-                token = SessionToken::new()?;
-                if !sessions.contains_key(&token) {
-                    break;
-                }
+        // Hold both read locks through insertion. A reset or reassignment either
+        // invalidates this login first, or revokes the newly inserted session.
+        let users = self.users.read().await;
+        let user = users.get(&login.id.0).ok_or(AppError::UserNotFound)?;
+        let user = user.read().await;
+        if !matches_login(&user, login) {
+            return Err(AppError::CredentialsWrong);
+        }
+        let mut sessions = self.sessions.write().await;
+        let token = loop {
+            let token = SessionToken::new()?;
+            if !sessions.contains_key(&token) {
+                break token;
             }
         };
-
-        let mut sessions = self.sessions.write().await;
 
         sessions.insert(
             token,
             Session {
                 created_at: Instant::now(),
                 expiration,
-                user_id: user_id.0,
+                user_id: login.id.0,
             },
         );
 
@@ -882,5 +928,67 @@ impl Storage for JsonStorage {
         }
 
         Ok(user_hosts)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod write_tests {
+    use super::{random_bytes, write_private};
+    use std::{
+        fs, io,
+        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
+        path::PathBuf,
+    };
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> io::Result<Self> {
+            let mut nonce = [0; 16];
+            random_bytes(&mut nonce).expect("test directory name");
+            let dir = std::env::temp_dir().join(format!("moonlight-test-{}", hex::encode(nonce)));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[actix_web::test]
+    async fn replaces_a_complete_snapshot_with_private_permissions() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let path = fixture.0.join("data.json");
+        write_private(&path, "first snapshot").await?;
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let old = fs::File::open(&path)?;
+        write_private(&path, "new").await?;
+        let current = fs::metadata(&path)?;
+        assert_ne!(old.metadata()?.ino(), current.ino());
+        assert_eq!(io::read_to_string(old)?, "first snapshot");
+        assert_eq!(fs::read_to_string(&path)?, "new");
+        assert_eq!(current.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&fixture.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[actix_web::test]
+    async fn refuses_symlinks_and_cleans_up_failed_snapshots() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let target = fixture.0.join("target");
+        let link = fixture.0.join("data.json");
+        symlink(&target, &link)?;
+        assert!(write_private(&link, "new").await.is_err());
+        assert!(!target.exists());
+        fs::write(&target, "keep")?;
+        assert!(write_private(&link, "new").await.is_err());
+        assert_eq!(fs::read_link(&link)?, target);
+        assert_eq!(fs::read_to_string(&target)?, "keep");
+        assert_eq!(fs::read_dir(&fixture.0)?.count(), 2);
+        Ok(())
     }
 }

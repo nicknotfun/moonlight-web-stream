@@ -131,12 +131,8 @@ export class StreamInput {
             return
         }
 
-        console.debug("PASTE", data)
-
         const text = data.getData("text/plain")
         if (text) {
-            console.debug("PASTE TEXT", text)
-
             // Before sending text raise all keys
             this.raiseAllKeys()
 
@@ -166,14 +162,6 @@ export class StreamInput {
 
         const modifiers = convertToModifiers(event)
 
-        if ("debug" in console) {
-            console.debug(
-                isDown ? "DOWN" : "UP",
-                event.code,
-                convertToKey(event),
-                convertToModifiers(event)
-            )
-        }
         this.sendKey(isDown, key, modifiers)
     }
 

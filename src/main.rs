@@ -21,13 +21,12 @@ use tracing_subscriber::{
     layer::SubscriberExt,
     util::SubscriberInitExt,
 };
-use venator::Venator;
 
 use actix_web::{
     App as ActixApp, HttpServer,
     body::MessageBody,
     dev::{ServiceRequest, ServiceResponse},
-    http::header::{self, HeaderMap, HeaderValue},
+    http::header::{self, HeaderValue},
     middleware::{self, Next},
     web::{Data, scope},
 };
@@ -178,10 +177,7 @@ fn init_log(config: &Config) -> Option<non_blocking::WorkerGuard> {
         (None, None)
     };
 
-    let venator = config.log.dev_venator.then(Venator::default);
-
     Registry::default()
-        .with(venator)
         .with(env_filter.clone())
         .with(config_level_filter)
         .with(file_layer)
@@ -212,58 +208,27 @@ fn enable_ansi_windows() {
 
 struct ActixDebugSpan;
 
-impl ActixDebugSpan {
-    fn sanitize_headers(headers: &HeaderMap) -> Vec<(String, String)> {
-        const SENSITIVE: &[&str] = &[
-            "authorization",
-            "cookie",
-            "set-cookie",
-            "host",
-            "origin",
-            "x-forwarded-host",
-            "x-forwarded-for",
-        ];
-
-        headers
-            .iter()
-            .map(|(name, value)| {
-                let name_str = name.as_str().to_string();
-
-                let value_str = if SENSITIVE.contains(&name_str.to_ascii_lowercase().as_str()) {
-                    "<redacted>".to_string()
-                } else {
-                    value.to_str().unwrap_or("<binary>").to_string()
-                };
-
-                (name_str, value_str)
-            })
-            .collect()
-    }
-}
-
 impl RootSpanBuilder for ActixDebugSpan {
     fn on_request_start(request: &ServiceRequest) -> Span {
-        let span = span!(
+        // Log the registered route only. Arbitrary headers, URL parameters and
+        // query strings can carry credentials, including proxy-supplied identity.
+        span!(
             Level::DEBUG,
             "http_request",
             method = %request.method(),
-            path = %request.uri().path_and_query().map(|x| x.as_str()).unwrap_or(""),
-        );
-
-        span.in_scope(|| {
-            trace!(
-                headers = ?Self::sanitize_headers(request.headers()),
-                peer_addr = ?request.peer_addr(),
-                "request details",
-            )
-        });
-
-        span
+            route = request.match_pattern().as_deref().unwrap_or("<unmatched>"),
+        )
     }
     fn on_request_end<B: MessageBody>(
-        _span: Span,
-        _outcome: &Result<ServiceResponse<B>, actix_web::Error>,
+        span: Span,
+        outcome: &Result<ServiceResponse<B>, actix_web::Error>,
     ) {
+        match outcome {
+            Ok(response) => {
+                trace!(parent: &span, status = response.status().as_u16(), "request completed")
+            }
+            Err(_) => trace!(parent: &span, "request failed"),
+        }
     }
 }
 
@@ -355,4 +320,50 @@ fn random_bytes(bytes: &mut [u8]) -> Result<(), AppError> {
         .random_bytes(bytes)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{HttpResponse, test::TestRequest};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn request_trace_omits_identifying_data() {
+        let capture = Capture::default();
+        let output = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || output.clone())
+            .finish();
+        let request = TestRequest::post()
+            .uri("/private-path?user=private-user")
+            .insert_header(("X-Custom-Identity", "private-subject"))
+            .insert_header(("Cookie", "mlSession=private-session"))
+            .peer_addr("192.0.2.9:4242".parse().expect("test address"))
+            .to_srv_request();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = ActixDebugSpan::on_request_start(&request);
+            let response = request.into_response(HttpResponse::NoContent().finish());
+            ActixDebugSpan::on_request_end(span, &Ok(response));
+        });
+        let log = String::from_utf8(capture.0.lock().expect("log buffer").clone()).expect("UTF-8");
+        assert!(log.contains("POST") && log.contains("204"));
+        assert!(!log.contains("private-") && !log.contains("192.0.2.9"));
+    }
 }

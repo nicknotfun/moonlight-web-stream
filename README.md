@@ -1,5 +1,8 @@
 
 # Moonlight Web
+
+> **Fork for a dedicated streaming relay.** See [Stream diagnostics and deployment](RELAY.md) for the new stats panel, matched browser and server build, and security changes. The upstream downloads and container images linked below do not include these changes.
+
 An unofficial [Moonlight Client](https://moonlight-stream.org/) allowing you to stream your pc to the Web.
 It hosts a Web Server which will forward [Sunshine](https://docs.lizardbyte.dev/projects/sunshine/latest/) traffic to a Browser using the [WebRTC Api](https://webrtc.org/).
 
@@ -534,7 +537,7 @@ Thanks to everyone who contributed to make this software better :).
 ## Building
 Clone this repository:
 ```sh
-git clone https://github.com/MrCreativ3001/moonlight-web-stream.git
+git clone https://github.com/nicknotfun/moonlight-web-stream.git
 ```
 A [Rust](https://www.rust-lang.org/tools/install) installation is required.
 
@@ -543,7 +546,7 @@ Moonlight Web consists the [web server binary](#building-the-web-server) and a [
 ### Building the Web Server
 Run
 ```sh
-cargo build --release
+cargo build --locked --release
 ```
 .
 
@@ -560,8 +563,9 @@ To generate bindings to rust code it is using [Uniffi Bindgen React Native](http
 This has a dependency on wasm-bindgen.
 
 ```sh
-cargo install wasm-bindgen-cli
-npm install
+cargo install --locked wasm-bindgen-cli --version 0.2.128
+npm ci --ignore-scripts
+npm test
 npm run build
 ```
 

@@ -3,11 +3,12 @@ import { WebSocketChannel, WebSocketClientboundMessage, WebSocketServerboundMess
 import { ClientInputEvent, ControlPacket, ControlPacketConfig, controlPacketDeserialize, controlPacketSerialize, InputBatcher, PacketDirection } from "../../uniffi/moonlight_common_bindings"
 import { globalObject } from "../../util"
 import { Logger } from "../log"
-import { buildPipeline, getPipe, OutputPipeStatic, Pipe, Pipeline, pipelineInputType, pipelineToString } from "../pipeline"
+import { buildPipeline, Pipe, Pipeline, pipelineInputType, pipelineToString } from "../pipeline"
 import { DataPipe } from "../pipeline/pipes"
 import { StatValue } from "../stats"
 import { createSupportedVideoFormatsBits, getSelectedVideoCodec } from "../video"
-import { generateControlPacketConfig, IControlStream, Transport, TransportAudioType, TransportConnectData, TransportOptions, TransportShutdown, TransportVideoType } from "./index"
+import { generateControlPacketConfig, IControlStream, Transport, TransportConnectData, TransportOptions, TransportShutdown } from "./index"
+import { WebSocketStats } from "./ws_stats"
 
 export class WebSocketTransport implements Transport {
     readonly implementationName: string = "web_socket"
@@ -23,8 +24,7 @@ export class WebSocketTransport implements Transport {
     private onOpen: Promise<void>
     private wasConnected: boolean = false
 
-    private internalOnConnect: () => void = () => { }
-    private onConnected: Promise<void> = new Promise(resolve => this.internalOnConnect = resolve)
+    private readonly stats = new WebSocketStats()
 
     private connectData: TransportConnectData | null = null
 
@@ -68,7 +68,7 @@ export class WebSocketTransport implements Transport {
 
             if ("Response" in message) {
                 const response = message.Response
-                this.logger?.debug(`received stream response: ${JSON.stringify(response)}`)
+                this.logger?.debug("received stream response")
 
                 this.wasConnected = true
 
@@ -94,24 +94,18 @@ export class WebSocketTransport implements Transport {
                     appName: response.app_name ?? "Unknown",
                 }
 
-                this.internalOnConnect()
-
                 if (this.onconnect) {
                     this.onconnect(this.connectData)
                 }
             } else if ("Stats" in message) {
                 if ("Pong" in message.Stats) {
-                    const pongId = message.Stats.Pong
-                    this.onPongReceive(pongId)
+                    this.stats.pong(message.Stats.Pong)
                 } else if ("RelayRtt" in message.Stats) {
                     const relayRtt = message.Stats.RelayRtt
-                    this.relayStats = {
-                        rttMs: relayRtt.rtt_ms,
-                        rttVarianceMs: relayRtt.rtt_variance_ms
-                    }
+                    this.stats.relayRtt(relayRtt.rtt_ms, relayRtt.rtt_variance_ms)
                 }
             } else if ("HostError" in message) {
-                this.logger?.debug(`Host failed with code ${message.HostError.code}${message.HostError.reason ? `: ${message.HostError.reason}` : ""}`, { type: "fatalDescription" })
+                this.logger?.debug(`Host failed with code ${message.HostError.code}`, { type: "fatalDescription" })
 
                 this.close()
             }
@@ -122,6 +116,7 @@ export class WebSocketTransport implements Transport {
             if (channel == WebSocketChannel.CONTROL) {
                 this.controlStream.onRawPacket(view.subarray(1))
             } else if (channel == WebSocketChannel.VIDEO) {
+                this.stats.videoMessage(view.byteLength)
                 this.videoPipeline?.submitData(view.subarray(1))
                 if (this.videoPipeline && "pollRequestIdr" in this.videoPipeline && typeof this.videoPipeline.pollRequestIdr == "function" && this.videoPipeline.pollRequestIdr()) {
                     this.logger?.debug("requesting idr")
@@ -129,6 +124,7 @@ export class WebSocketTransport implements Transport {
                     this.controlStream.sendRaw(new ControlPacket.RequestIdr())
                 }
             } else if (channel == WebSocketChannel.AUDIO) {
+                this.stats.audioMessage(view.byteLength)
                 this.audioPipeline?.submitData(view.subarray(1))
             }
         }
@@ -142,7 +138,7 @@ export class WebSocketTransport implements Transport {
         await this.onOpen
         this.options = options
 
-        this.logger?.debug(`Web Socket opened, sending stream request: ${JSON.stringify(options)}`)
+        this.logger?.debug("Web Socket opened, sending stream request")
 
         this.sendMessage({
             Request: {
@@ -203,75 +199,31 @@ export class WebSocketTransport implements Transport {
         return null
     }
 
-    private relayStats: { rttMs: number, rttVarianceMs: number } | null = null
+    resetStats() {
+        this.stats.reset()
+    }
+
     async getStats(): Promise<Record<string, StatValue>> {
-        const out: Record<string, StatValue> = {}
-
-        if (this.connectData) {
-            out.codec = this.connectData.videoSetup.codec
-            out.resolution = `Width: ${this.connectData.videoSetup.width}, Height: ${this.connectData.videoSetup.height}, Fps: ${this.connectData.videoSetup.fps}`
+        if (!this.connectData || this.ws.readyState !== WebSocket.OPEN || this.dispatchedClosed) {
+            return {}
         }
 
-        if (this.relayStats) {
-            out.hostToRelayRttMs = this.relayStats.rttMs
-            out.hostToRelayRttVarianceMs = this.relayStats.rttVarianceMs
+        const { codec, width, height } = this.connectData.videoSetup
+        const out: Record<string, StatValue> = this.stats.sample(id => this.sendMessage({ Stats: { Ping: id } }))
+        out.codec = String(codec).toUpperCase()
+        if (width > 0 && height > 0) {
+            out.resolution = `${width}×${height}`
         }
-        out.relayToClientRttMs = await this.doPing()
-
         return out
-    }
-
-    // Do ping pong to get rtt
-    private onPongPromise: Promise<number> | null = null
-    private pongReceiveResolve: (() => void) | null = null
-
-    private onPongReceive(_id: number) {
-        if (this.pongReceiveResolve) {
-            this.pongReceiveResolve()
-        }
-    }
-    private async doPing(): Promise<number> {
-        // Make sure that the socket is open and we're connected
-        await this.onConnected
-
-        // Check if we've already send a ping
-        if (this.onPongPromise) {
-            return await this.onPongPromise
-        }
-
-        // Setup pong receive
-        this.onPongPromise = new Promise<number>(resolve => {
-            const start = performance.now()
-
-            this.pongReceiveResolve = () => {
-                this.pongReceiveResolve = null
-                this.onPongPromise = null
-
-                const diff = performance.now() - start
-                resolve(diff)
-            }
-        })
-
-        // Send Ping
-        this.sendMessage({
-            Stats: {
-                Ping: Math.floor(Math.random() * 1000)
-            }
-        })
-
-        return await this.onPongPromise
     }
 
     private dispatchedClosed: boolean = false
     async close(): Promise<void> {
+        if (this.dispatchedClosed) return
+        this.dispatchedClosed = true
+        this.resetStats()
         this.ws.close()
-        if (!this.dispatchedClosed && this.onclose) {
-            if (this.wasConnected) {
-                this.onclose("failed")
-            } else {
-                this.onclose("failednoconnect")
-            }
-        }
+        this.onclose?.(this.wasConnected ? "failed" : "failednoconnect")
     }
 
 }
@@ -321,7 +273,7 @@ class WebSocketControlStream implements IControlStream {
 
         const packetBuffer = controlPacketSerialize(this.config, packet)
         if (!packetBuffer) {
-            console.debug("failed to serialize control packet", packet)
+            console.debug("failed to serialize control packet")
             return
         }
         const packetView = new Uint8Array(packetBuffer)
@@ -337,7 +289,7 @@ class WebSocketControlStream implements IControlStream {
         if (this.onreceive && packet) {
             this.onreceive(packet)
         } else if (!packet) {
-            console.debug("failed to deserialize packet", packetBuffer)
+            console.debug("failed to deserialize packet")
         }
     }
 

@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::sleep;
 use tokio::{select, spawn};
-use tracing::{Instrument, debug, debug_span, info, trace, warn};
+use tracing::{Instrument, debug, debug_span, info, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::PeerConnection;
 
@@ -63,7 +63,6 @@ impl ControlChannel {
                     }
                     connected = true;
 
-                    trace!(message = ?message, "sending control message to webrtc peer over data channel");
                     if let Err(err) = channel.send(message).await {
                         warn!(error = %err, "failed to send message over data channel");
                     }
@@ -96,7 +95,7 @@ impl ControlChannel {
         if !label.starts_with("moonlight.control.") {
             return false;
         }
-        info!(label = %label, "adding control channel");
+        info!("adding control channel");
 
         let channel = channel.clone();
         let on_receive_sender = self.on_receive_sender.clone();
@@ -112,7 +111,7 @@ impl ControlChannel {
                     }
                 }
             }
-            .instrument(debug_span!("data channel", label = %label)),
+            .instrument(debug_span!("data channel")),
         );
 
         true
@@ -158,7 +157,7 @@ impl ControlChannel {
                     };
 
                     let Some(packet) = ControlPacket::deserialize(PacketDirection::ServerBound, &self.config, &packet) else {
-                        warn!(packet = ?packet, "failed to deserialize packet from webrtc client");
+                        warn!("failed to deserialize packet from webrtc client");
                         continue;
                     };
 
