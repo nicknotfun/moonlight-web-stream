@@ -109,7 +109,7 @@ pub async fn webrtc_loop(
             }
             _ = StatsChannel::tick(&mut stats), if matches!(peer_state, RTCPeerConnectionState::Connected) => {
                 if let Some(stats) = &mut stats {
-                    stats.publish(stream.estimated_rtt().ok());
+                    stats.publish(stream.control_rtt());
                 }
             }
             Some(track) = async { if on_track.is_closed() { pending().await } else { on_track.recv().await } } => {

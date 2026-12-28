@@ -21,6 +21,8 @@ use moonlight_common_types::{
 };
 use sans_io_time::Instant;
 
+pub use super::rtt::ControlRtt;
+
 use tracing::{Level, debug, info, instrument, trace, warn};
 
 use crate::stream::{
@@ -147,6 +149,10 @@ impl ControlStream {
             host,
             events: Default::default(),
         })
+    }
+
+    pub fn control_rtt(&self) -> Option<ControlRtt> {
+        self.host.control_rtt(self.peer)
     }
 
     pub fn estimated_rtt(&self) -> Result<EstimatedRttInfo, Error> {

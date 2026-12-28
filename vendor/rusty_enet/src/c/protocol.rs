@@ -402,6 +402,7 @@ unsafe fn enet_protocol_remove_sent_reliable_command<S: Socket>(
     peer: *mut ENetPeer<S>,
     reliable_sequence_number: u16,
     channel_id: u8,
+    echoed_time: Option<u32>,
 ) -> ENetProtocolCommand {
     let mut outgoing_command: *mut ENetOutgoingCommand = core::ptr::null_mut();
     let mut current_command: ENetListIterator;
@@ -433,6 +434,28 @@ unsafe fn enet_protocol_remove_sent_reliable_command<S: Socket>(
     }
     if outgoing_command.is_null() {
         return ENET_PROTOCOL_COMMAND_NONE;
+    }
+    // The channel and sequence matched a pending command. Discard ambiguous
+    // measurements on retries (Karn's rule), stale echoes and clock reversals.
+    if (*outgoing_command).send_attempts == 1 && echoed_time == Some((*outgoing_command).sent_time) {
+        let host = (*peer).host;
+        let now = (*host).time.assume_init_ref()();
+        if let Some(sample) = now.checked_sub((*outgoing_command).sent_at)
+            .filter(|d| d.as_secs() < 86_400)
+        {
+            let millis = |d: core::time::Duration| d.as_nanos().div_ceil(1_000_000).max(1) as u32;
+            if (*peer).precise_rtt.is_some() {
+                enet_peer_throttle(peer, millis(sample));
+            }
+            let rtt = crate::RoundTrip::update((*peer).precise_rtt, sample);
+            (*peer).precise_rtt = Some(rtt);
+            (*peer).round_trip_time = millis(rtt.mean);
+            // Leave at least one timer tick of deviation for retransmissions.
+            (*peer).round_trip_time_variance = millis(rtt.deviation);
+            (*host).socket.assume_init_mut().on_reliable_ack(
+                usize::from((*peer).incoming_peer_id), sample,
+            );
+        }
     }
     if (channel_id as usize) < (*peer).channel_count {
         let channel: *mut ENetChannel = ((*peer).channels).offset(channel_id as isize);
@@ -1212,7 +1235,6 @@ unsafe fn enet_protocol_handle_acknowledge<S: Socket>(
     peer: *mut ENetPeer<S>,
     command: *const ENetProtocol,
 ) -> i32 {
-    let mut round_trip_time: u32;
     let mut received_sent_time: u32;
     if (*peer).state == ENET_PEER_STATE_DISCONNECTED as i32 as u32
         || (*peer).state == ENET_PEER_STATE_ZOMBIE as i32 as u32
@@ -1227,45 +1249,12 @@ unsafe fn enet_protocol_handle_acknowledge<S: Socket>(
     if ((*host).service_time).wrapping_sub(received_sent_time) >= 86400000_i32 as u32 {
         return 0_i32;
     }
-    round_trip_time =
-        if ((*host).service_time).wrapping_sub(received_sent_time) >= 86400000_i32 as u32 {
-            received_sent_time.wrapping_sub((*host).service_time)
-        } else {
-            ((*host).service_time).wrapping_sub(received_sent_time)
-        };
-    round_trip_time = if round_trip_time > 1_i32 as u32 {
-        round_trip_time
-    } else {
-        1_i32 as u32
-    };
-    if (*peer).last_receive_time > 0_i32 as u32 {
-        enet_peer_throttle(peer, round_trip_time);
-        (*peer).round_trip_time_variance = (*peer)
-            .round_trip_time_variance
-            .wrapping_sub(((*peer).round_trip_time_variance).wrapping_div(4_i32 as u32));
-        if round_trip_time >= (*peer).round_trip_time {
-            let diff: u32 = round_trip_time.wrapping_sub((*peer).round_trip_time);
-            (*peer).round_trip_time_variance = (*peer)
-                .round_trip_time_variance
-                .wrapping_add(diff.wrapping_div(4_i32 as u32));
-            (*peer).round_trip_time = (*peer)
-                .round_trip_time
-                .wrapping_add(diff.wrapping_div(8_i32 as u32));
-        } else {
-            let diff_0: u32 = ((*peer).round_trip_time).wrapping_sub(round_trip_time);
-            (*peer).round_trip_time_variance = (*peer)
-                .round_trip_time_variance
-                .wrapping_add(diff_0.wrapping_div(4_i32 as u32));
-            (*peer).round_trip_time = (*peer)
-                .round_trip_time
-                .wrapping_sub(diff_0.wrapping_div(8_i32 as u32));
-        }
-    } else {
-        (*peer).round_trip_time = round_trip_time;
-        (*peer).round_trip_time_variance = round_trip_time
-            .wrapping_add(1_i32 as u32)
-            .wrapping_div(2_i32 as u32);
-    }
+    let command_number = enet_protocol_remove_sent_reliable_command(
+        peer,
+        u16::from_be((*command).acknowledge.received_reliable_sequence_number),
+        (*command).header.channel_id,
+        Some(received_sent_time),
+    );
     if (*peer).round_trip_time < (*peer).lowest_round_trip_time {
         (*peer).lowest_round_trip_time = (*peer).round_trip_time;
     }
@@ -1298,13 +1287,6 @@ unsafe fn enet_protocol_handle_acknowledge<S: Socket>(
         1_i32 as u32
     };
     (*peer).earliest_timeout = 0_i32 as u32;
-    let received_reliable_sequence_number =
-        u16::from_be((*command).acknowledge.received_reliable_sequence_number) as u32;
-    let command_number = enet_protocol_remove_sent_reliable_command(
-        peer,
-        received_reliable_sequence_number as u16,
-        (*command).header.channel_id,
-    );
     match (*peer).state {
         2 => {
             if command_number as u32 != ENET_PROTOCOL_COMMAND_VERIFY_CONNECT as i32 as u32 {
@@ -1353,7 +1335,7 @@ unsafe fn enet_protocol_handle_verify_connect<S: Socket>(
         enet_protocol_dispatch_state(host, peer, ENET_PEER_STATE_ZOMBIE);
         return -1_i32;
     }
-    enet_protocol_remove_sent_reliable_command(peer, 1_i32 as u16, 0xff_i32 as u8);
+    enet_protocol_remove_sent_reliable_command(peer, 1_i32 as u16, 0xff_i32 as u8, None);
     if channel_count < (*peer).channel_count {
         (*peer).channel_count = channel_count;
     }
@@ -1985,6 +1967,7 @@ unsafe fn enet_protocol_check_outgoing_commands<S: Socket>(
                     enet_list_remove(&mut (*outgoing_command).outgoing_command_list),
                 );
                 (*outgoing_command).sent_time = (*host).service_time;
+                (*outgoing_command).sent_at = (*host).time.assume_init_ref()();
                 (*host).header_flags = ((*host).header_flags as i32
                     | ENET_PROTOCOL_HEADER_FLAG_SENT_TIME as i32)
                     as u16;

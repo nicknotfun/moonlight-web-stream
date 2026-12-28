@@ -80,6 +80,10 @@ pub trait Socket: Sized {
     fn init(&mut self, _socket_options: SocketOptions) -> Result<(), Self::Error> {
         Ok(())
     }
+    /// A reliable command was acknowledged on its first transmission. The peer
+    /// index is local, and the duration uses the host's full-resolution clock.
+    fn on_reliable_ack(&mut self, _peer: usize, _rtt: core::time::Duration) {}
+
     /// Try to send data. Should return the number of bytes successfully sent, or an error.
     fn send(&mut self, address: Self::Address, buffer: &[u8]) -> Result<usize, Self::Error>;
 

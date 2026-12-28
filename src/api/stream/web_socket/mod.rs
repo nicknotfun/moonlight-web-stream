@@ -21,7 +21,8 @@ use actix_ws::{CloseCode, Message, MessageStream};
 use bytes::Bytes;
 use moonlight_common::{
     proto::stream::{
-        audio::stream::AudioStreamEvent, control::stream::ControlStreamEvent,
+        audio::stream::AudioStreamEvent,
+        control::stream::{ControlRtt, ControlStreamEvent},
         video::stream::VideoStreamEvent,
     },
     tokio::{MoonlightStream, MoonlightStreamEvent},
@@ -30,7 +31,7 @@ use moonlight_common::{
         audio::AudioConfig,
         connection::{EncryptionFlags, MoonlightStreamSettings, StreamingConfig},
         control::{
-            ActiveGamepads, EstimatedRttInfo,
+            ActiveGamepads,
             packet::{ControlPacket, ControlPacketConfig, PacketDirection},
         },
         error::Error as MoonlightError,
@@ -459,7 +460,7 @@ async fn ws_loop(
             }
             // relay stats
             _ = relay_stats_ticker.tick() => {
-                send_relay_rtt(ws_sender, stream.estimated_rtt())?;
+                send_relay_rtt(ws_sender, stream.control_rtt())?;
             }
             // Handle incoming ws requests
             result = ws_receiver.recv() => {
@@ -549,20 +550,14 @@ fn video_packet(is_idr: bool, timestamp: Duration, buffers: &[VideoFrameBuffer<B
     WsData::Bytes(packet.into())
 }
 
-fn send_relay_rtt(
-    sender: &Sender<WsData>,
-    sample: Result<EstimatedRttInfo, MoonlightError>,
-) -> Result<(), AppError> {
-    let Ok(rtt) = sample else {
+fn send_relay_rtt(sender: &Sender<WsData>, sample: Option<ControlRtt>) -> Result<(), AppError> {
+    let Some(rtt) = sample else {
         trace!("host RTT unavailable, skipping sample");
         return Ok(());
     };
     send_ws_message(
         sender,
-        WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayRtt {
-            rtt_ms: rtt.rtt.as_millis() as u32,
-            rtt_variance_ms: rtt.rtt_variance.as_millis() as u32,
-        }),
+        WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayRtt(rtt.into())),
     )
 }
 
@@ -599,13 +594,15 @@ mod tests {
     #[test]
     fn missing_rtt_skips_only_one_sample() -> Result<(), AppError> {
         let (sender, mut receiver) = channel(1);
-        send_relay_rtt(&sender, Err(MoonlightError::ConnectionTimeout))?;
+        send_relay_rtt(&sender, None)?;
         assert!(receiver.is_empty());
         send_relay_rtt(
             &sender,
-            Ok(EstimatedRttInfo {
-                rtt: Duration::from_millis(7),
-                rtt_variance: Duration::from_millis(2),
+            Some(ControlRtt {
+                latest: Duration::from_micros(127),
+                deviation: Duration::from_micros(30),
+                median: Duration::from_micros(119),
+                p95: Duration::from_micros(352),
             }),
         )?;
         let Ok(WsData::Text(text)) = receiver.try_recv() else {
@@ -613,7 +610,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            r#"{"Stats":{"RelayRtt":{"rtt_ms":7,"rtt_variance_ms":2}}}"#
+            r#"{"Stats":{"RelayRtt":{"rtt_ms":0.127,"rtt_variance_ms":0.03,"rtt_median_ms":0.119,"rtt_p95_ms":0.352}}}"#
         );
         Ok(())
     }

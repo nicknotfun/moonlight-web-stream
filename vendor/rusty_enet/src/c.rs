@@ -52,6 +52,7 @@ pub(crate) struct ENetOutgoingCommand {
     pub(crate) reliable_sequence_number: u16,
     pub(crate) unreliable_sequence_number: u16,
     pub(crate) sent_time: u32,
+    pub(crate) sent_at: core::time::Duration,
     pub(crate) round_trip_timeout: u32,
     pub(crate) queue_time: u32,
     pub(crate) fragment_offset: u32,

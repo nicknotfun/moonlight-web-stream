@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { WebSocketStats } from "../web/stream/transport/ws_stats.ts"
 
+const wire = { rtt_ms: 0, rtt_variance_ms: 0.02, rtt_median_ms: 0.12, rtt_p95_ms: 0.31 }
+
 function fixture() {
     const stats = new WebSocketStats()
     const sent = []
@@ -27,8 +29,10 @@ test("WebSocket counts received frames and payloads over the actual elapsed inte
 
 test("WebSocket preserves both RTT legs and expires old measurements", () => {
     const { stats, sent, sample } = fixture()
-    stats.relayRtt(0, 2, 0)
-    assert.deepEqual(sample(0), { hostToRelayRttMs: 0, hostToRelayRttVarianceMs: 2 })
+    stats.relayRtt(wire, 0)
+    assert.deepEqual(sample(0), {
+        hostToRelayRttMs: 0, hostToRelayRttVarianceMs: 0.02, hostToRelayRttMedianMs: 0.12, hostToRelayRttP95Ms: 0.31
+    })
     stats.pong(sent[0] + 1, 5)
     assert.equal(sample(10).relayToClientRttMs, undefined)
     stats.pong(sent[0], 22.75)
@@ -60,7 +64,7 @@ test("WebSocket retries a missing pong and rejects late replies", () => {
 
 test("WebSocket resets samples and probes on detach and ignores a long gap", () => {
     const { stats, sent, sample } = fixture()
-    stats.relayRtt(3, 1, 0)
+    stats.relayRtt(wire, 0)
     sample(10)
     stats.videoMessage(1000)
     stats.reset()
@@ -70,7 +74,8 @@ test("WebSocket resets samples and probes on detach and ignores a long gap", () 
     assert.equal(sample(40).relayToClientRttMs, undefined)
     stats.videoMessage(5000)
     assert.deepEqual(sample(9000), {})
-    stats.relayRtt(NaN, Infinity, 9000)
+    stats.relayRtt({ ...wire, rtt_p95_ms: NaN }, 9000)
+    stats.relayRtt({ ...wire, rtt_median_ms: Infinity }, 9000)
     assert.deepEqual(sample(9000), {})
 })
 

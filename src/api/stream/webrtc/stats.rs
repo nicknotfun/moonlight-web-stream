@@ -1,6 +1,6 @@
 use std::{future::pending, sync::Arc, time::Duration};
 
-use moonlight_common::types::control::EstimatedRttInfo;
+use moonlight_common::proto::stream::control::stream::ControlRtt;
 use rtc::data_channel::RTCDataChannelState;
 use tokio::{
     select,
@@ -10,12 +10,14 @@ use tokio::{
 };
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
+use crate::api::bindings::RelayRtt;
+
 pub(super) const LABEL: &str = "moonlight.stats.v1";
 
 #[derive(Clone, Copy, serde::Serialize)]
 struct Sample {
-    rtt_ms: u32,
-    rtt_variance_ms: u32,
+    #[serde(flatten)]
+    rtt: RelayRtt,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_processing_ms: Option<f64>,
 }
@@ -34,13 +36,11 @@ impl FrameTimings {
         }
     }
 
-    fn finish(&mut self, rtt: Option<EstimatedRttInfo>) -> Option<Sample> {
+    fn finish(&mut self, rtt: Option<ControlRtt>) -> Option<Sample> {
         // Discard this interval even when the control peer has no RTT estimate.
         let Self { total, count } = std::mem::take(self);
-        let rtt = rtt?;
         Some(Sample {
-            rtt_ms: rtt.rtt.as_millis() as u32,
-            rtt_variance_ms: rtt.rtt_variance.as_millis() as u32,
+            rtt: rtt?.into(),
             host_processing_ms: (count > 0)
                 .then(|| total.as_micros() as f64 / (1000.0 * f64::from(count))),
         })
@@ -107,7 +107,7 @@ impl StatsChannel {
         self.frames.record(latency);
     }
 
-    pub(super) fn publish(&mut self, rtt: Option<EstimatedRttInfo>) {
+    pub(super) fn publish(&mut self, rtt: Option<ControlRtt>) {
         if let Some(sample) = self.frames.finish(rtt) {
             self.latest.send_replace(Some(sample));
         }
@@ -128,22 +128,28 @@ mod tests {
 
     #[test]
     fn empty_interval_omits_host_processing() {
-        let sample = FrameTimings::default().finish(Some(EstimatedRttInfo {
-            rtt: Duration::from_micros(12_900),
-            rtt_variance: Duration::ZERO,
+        let sample = FrameTimings::default().finish(Some(ControlRtt {
+            latest: Duration::from_micros(123),
+            deviation: Duration::ZERO,
+            median: Duration::from_micros(109),
+            p95: Duration::from_micros(276),
         }));
         assert_eq!(
             serde_json::to_value(sample).ok(),
-            Some(serde_json::json!({"rtt_ms": 12, "rtt_variance_ms": 0}))
+            Some(serde_json::json!({
+                "rtt_ms": 0.123, "rtt_variance_ms": 0.0, "rtt_median_ms": 0.109, "rtt_p95_ms": 0.276,
+            }))
         );
     }
 
     #[test]
     fn averages_only_reported_frames_and_resets_on_every_tick() {
         let mut frames = FrameTimings::default();
-        let rtt = Some(EstimatedRttInfo {
-            rtt: Duration::from_millis(7),
-            rtt_variance: Duration::from_millis(2),
+        let rtt = Some(ControlRtt {
+            latest: Duration::from_millis(7),
+            deviation: Duration::from_millis(2),
+            median: Duration::from_millis(6),
+            p95: Duration::from_millis(10),
         });
         frames.record(Some(Duration::from_micros(1_200)));
         frames.record(None);
@@ -151,7 +157,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(frames.finish(rtt)).ok(),
             Some(serde_json::json!({
-                "rtt_ms": 7, "rtt_variance_ms": 2, "host_processing_ms": 1.75,
+                "rtt_ms": 7.0, "rtt_variance_ms": 2.0, "rtt_median_ms": 6.0,
+                "rtt_p95_ms": 10.0, "host_processing_ms": 1.75,
             }))
         );
         frames.record(None);
@@ -187,12 +194,17 @@ mod tests {
             }),
         };
         for ms in [25, 30] {
-            stats.publish(Some(EstimatedRttInfo {
-                rtt: Duration::from_millis(ms),
-                rtt_variance: Duration::ZERO,
+            stats.publish(Some(ControlRtt {
+                latest: Duration::from_millis(ms),
+                deviation: Duration::ZERO,
+                median: Duration::from_millis(25),
+                p95: Duration::from_millis(ms),
             }));
         }
-        assert_eq!(samples.borrow_and_update().map(|s| s.rtt_ms), Some(30));
+        assert_eq!(
+            samples.borrow_and_update().map(|s| s.rtt.rtt_ms),
+            Some(30.0)
+        );
         assert!(matches!(samples.has_changed(), Ok(false)));
 
         drop(samples);

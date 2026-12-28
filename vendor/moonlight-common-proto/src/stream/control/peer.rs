@@ -326,6 +326,10 @@ impl ControlHost {
         self.peer_data.keys().copied()
     }
 
+    pub(crate) fn control_rtt(&self, peer: ControlPeerId) -> Option<super::rtt::ControlRtt> {
+        self.host.control_rtt(peer.0)
+    }
+
     pub fn peer_estimated_rtt(&self, peer: ControlPeerId) -> Option<EstimatedRttInfo> {
         let peer = self.host.peer(peer.0)?;
 

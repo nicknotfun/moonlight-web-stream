@@ -2,6 +2,7 @@ use core::{
     alloc::Layout,
     mem::MaybeUninit,
     ptr::{addr_of_mut, write_bytes},
+    time::Duration,
 };
 
 use crate::{
@@ -36,6 +37,27 @@ pub(crate) const ENET_PEER_STATE_DISCONNECTED: _ENetPeerState = 0;
 pub(crate) type _ENetPeerFlag = u32;
 pub(crate) const ENET_PEER_FLAG_CONTINUE_SENDING: _ENetPeerFlag = 2;
 pub(crate) const ENET_PEER_FLAG_NEEDS_DISPATCH: _ENetPeerFlag = 1;
+// Keep ENet's smoothing weights, rounding only the projections used by
+// millisecond protocol timers. All samples are bounded by ENet's time horizon.
+#[derive(Clone, Copy)]
+pub(crate) struct RoundTrip {
+    pub(crate) mean: Duration,
+    pub(crate) deviation: Duration,
+}
+
+impl RoundTrip {
+    pub(crate) fn update(previous: Option<Self>, sample: Duration) -> Self {
+        let Some(old) = previous else {
+            return Self { mean: sample, deviation: sample / 2 };
+        };
+        let error = old.mean.max(sample) - old.mean.min(sample);
+        Self {
+            mean: (old.mean * 7 + sample) / 8,
+            deviation: (old.deviation * 3 + error) / 4,
+        }
+    }
+}
+
 #[repr(C)]
 pub(crate) struct ENetPeer<S: Socket> {
     pub(crate) dispatch_list: ENetListNode,
@@ -80,6 +102,7 @@ pub(crate) struct ENetPeer<S: Socket> {
     pub(crate) lowest_round_trip_time: u32,
     pub(crate) last_round_trip_time_variance: u32,
     pub(crate) highest_round_trip_time_variance: u32,
+    pub(crate) precise_rtt: Option<RoundTrip>,
     pub(crate) round_trip_time: u32,
     pub(crate) round_trip_time_variance: u32,
     pub(crate) mtu: u32,
@@ -469,6 +492,7 @@ pub(crate) unsafe fn enet_peer_reset<S: Socket>(peer: *mut ENetPeer<S>) {
     (*peer).lowest_round_trip_time = PEER_DEFAULT_ROUND_TRIP_TIME as i32 as u32;
     (*peer).last_round_trip_time_variance = 0_i32 as u32;
     (*peer).highest_round_trip_time_variance = 0_i32 as u32;
+    (*peer).precise_rtt = None;
     (*peer).round_trip_time = PEER_DEFAULT_ROUND_TRIP_TIME as i32 as u32;
     (*peer).round_trip_time_variance = 0_i32 as u32;
     (*peer).mtu = (*(*peer).host).mtu;
@@ -719,6 +743,7 @@ pub(crate) unsafe fn enet_peer_setup_outgoing_command<S: Socket>(
     }
     (*outgoing_command).send_attempts = 0_i32 as u16;
     (*outgoing_command).sent_time = 0_i32 as u32;
+    (*outgoing_command).sent_at = Duration::ZERO;
     (*outgoing_command).round_trip_timeout = 0_i32 as u32;
     (*outgoing_command).command.header.reliable_sequence_number =
         (*outgoing_command).reliable_sequence_number.to_be();

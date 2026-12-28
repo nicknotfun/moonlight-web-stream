@@ -20,8 +20,9 @@ function fixture(t) {
     return { stats, peer, channels, sample: now => stats.sample(peer, now) }
 }
 
-const message = { data: '{"rtt_ms":0,"rtt_variance_ms":2}' }
-const reading = { hostToRelayRttMs: 0, hostToRelayRttVarianceMs: 2 }
+const wire = { rtt_ms: 0.116, rtt_variance_ms: 0, rtt_median_ms: 0.12, rtt_p95_ms: 0.31 }
+const message = { data: JSON.stringify(wire) }
+const reading = { hostToRelayRttMs: 0.116, hostToRelayRttVarianceMs: 0, hostToRelayRttMedianMs: 0.12, hostToRelayRttP95Ms: 0.31 }
 
 test("WebRTC requests host RTT once after connecting and expires it after three seconds", t => {
     const { peer, channels, sample } = fixture(t)
@@ -49,7 +50,9 @@ test("WebRTC ignores invalid host RTT messages and discards readings on disconne
         new Uint8Array(8), null, "{", "null", "{}", '{"rtt_ms":2}',
         '{"rtt_ms":-1,"rtt_variance_ms":1}', '{"rtt_ms":0,"rtt_variance_ms":-1}',
         '{"rtt_ms":"2","rtt_variance_ms":0}', '{"rtt_ms":2,"rtt_variance_ms":null}',
-        '{"rtt_ms":1e999,"rtt_variance_ms":0}', message.data.padEnd(512)
+        '{"rtt_ms":1e999,"rtt_variance_ms":0}', message.data.padEnd(512),
+        JSON.stringify({ ...wire, rtt_p95_ms: 0.01 }), JSON.stringify({ ...wire, rtt_median_ms: -1 }),
+        JSON.stringify({ ...wire, rtt_p95_ms: "1" }), JSON.stringify({ ...wire, rtt_ms: "0" })
     ]) {
         channel.onmessage({ data })
         assert.deepEqual(sample(), {})
@@ -112,7 +115,7 @@ test("host frame timings only appear while the host supplies them", t => {
     sample()
     const [channel] = channels
     for (const value of [0, 4.5, -1, "5", null, undefined]) {
-        channel.onmessage({ data: JSON.stringify({ rtt_ms: 0, rtt_variance_ms: 2, host_processing_ms: value }) })
+        channel.onmessage({ data: JSON.stringify({ ...wire, host_processing_ms: value }) })
         const expected = typeof value === "number" && value >= 0 ? { ...reading, hostProcessingMs: value } : reading
         assert.deepEqual(sample(), expected)
     }

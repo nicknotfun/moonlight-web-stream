@@ -1,9 +1,8 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     io::{Cursor, copy},
     net::SocketAddr,
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -16,7 +15,10 @@ use rusty_enet::{
 use sans_io_time::Instant;
 use tracing::{debug, trace};
 
-use crate::stream::runtime::Transmit;
+use crate::stream::{
+    control::rtt::{AckWindow, ControlRtt},
+    runtime::Transmit,
+};
 
 // TODO: dynamically set timeout, see https://github.com/jabuwu/rusty_enet/issues/4
 // TODO: this seems interesting: https://github.com/zpl-c/enet/blob/8647b6eaea881c86471ae29f732620d299fc20d7/include/enet.h#L296-L488
@@ -47,14 +49,14 @@ pub enum EnetEvent {
 }
 
 pub struct EnetHost {
-    last_now: Arc<Mutex<Instant>>,
+    last_poll: Instant,
     pub(crate) enet: Host<Io<SocketAddr>>,
     events: VecDeque<EnetEvent>,
 }
 
 impl EnetHost {
     pub fn new(now: Instant, config: EnetConfig) -> Self {
-        let last_now = Arc::new(Mutex::new(now));
+        let start = std::time::Instant::now();
 
         // This unwrap is safe because those settings don't fail, which would be the only error source
         #[allow(clippy::unwrap_used)]
@@ -65,30 +67,17 @@ impl EnetHost {
                 channel_limit: config.channel_limit,
                 incoming_bandwidth_limit: config.incoming_bandwidth.map(|x| x as u32),
                 outgoing_bandwidth_limit: config.outgoing_bandwidth.map(|x| x as u32),
-                time: {
-                    let start = now;
-                    let last_now = last_now.clone();
-                    Box::new(move || {
-                        let last_now = {
-                            // This is allowed because we:
-                            // 1. only we have got access to this mutex
-                            // 2. don't panic inside this implementation
-                            #[allow(clippy::unwrap_used)]
-                            let last_now = last_now.lock().unwrap();
-
-                            *last_now
-                        };
-
-                        last_now - start
-                    })
-                },
+                // Input can service ENet between network and timer events.
+                // Read the monotonic clock on every send and ACK, independently
+                // of the driver's deadline for the next maintenance poll.
+                time: Box::new(move || start.elapsed()),
                 ..Default::default()
             },
         )
         .unwrap();
 
         Self {
-            last_now,
+            last_poll: now,
             enet,
             events: Default::default(),
         }
@@ -107,7 +96,9 @@ impl EnetHost {
             return Ok(None);
         };
 
-        Ok(Some(peer.id()))
+        let id = peer.id();
+        self.enet.socket_mut().rtts.remove(&id.0);
+        Ok(Some(id))
     }
 
     pub fn disconnect_later(&mut self, id: PeerID, data: u32) -> Result<(), Error> {
@@ -143,7 +134,7 @@ impl EnetHost {
     }
 
     pub fn poll_timeout(&self) -> Instant {
-        self.last_now() + Duration::from_millis(50)
+        self.last_poll + Duration::from_millis(50)
     }
 
     pub fn poll_event(&mut self) -> Option<EnetEvent> {
@@ -160,7 +151,7 @@ impl EnetHost {
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
-        self.set_last_now(now);
+        self.last_poll = now;
 
         self.service();
     }
@@ -205,32 +196,26 @@ impl EnetHost {
                 }
             };
 
+            if let EnetEvent::Disconnect { peer, .. } = &event {
+                self.enet.socket_mut().rtts.remove(&peer.0);
+            }
             self.events.push_back(event);
         }
     }
 
-    fn set_last_now(&self, now: Instant) {
-        // This is allowed because we:
-        // 1. only we have got access to this mutex
-        // 2. don't panic inside this implementation
-        #[allow(clippy::unwrap_used)]
-        let mut last_now = self.last_now.lock().unwrap();
-
-        *last_now = now;
-    }
-    fn last_now(&self) -> Instant {
-        // This is allowed because we:
-        // 1. only we have got access to this mutex
-        // 2. don't panic inside this implementation
-        #[allow(clippy::unwrap_used)]
-        let last_now = self.last_now.lock().unwrap();
-
-        *last_now
+    pub fn control_rtt(&self, peer: PeerID) -> Option<ControlRtt> {
+        let deviation = self.peer(peer)?.round_trip_time_variance();
+        self.enet
+            .socket()
+            .rtts
+            .get(&peer.0)?
+            .snapshot(std::time::Instant::now(), deviation)
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct Io<A> {
+    rtts: HashMap<usize, AckWindow>,
     inbound: VecDeque<(A, Vec<u8>)>,
     outbound: VecDeque<(A, Bytes)>,
 }
@@ -238,6 +223,7 @@ pub(crate) struct Io<A> {
 impl<A> Default for Io<A> {
     fn default() -> Self {
         Self {
+            rtts: Default::default(),
             inbound: Default::default(),
             outbound: Default::default(),
         }
@@ -251,6 +237,13 @@ impl<A: Address + 'static> Socket for Io<A> {
     fn init(&mut self, _socket_options: SocketOptions) -> Result<(), Self::Error> {
         // NOTE: this implementation must not become fallable
         Ok(())
+    }
+
+    fn on_reliable_ack(&mut self, peer: usize, rtt: Duration) {
+        self.rtts
+            .entry(peer)
+            .or_default()
+            .record(std::time::Instant::now(), rtt);
     }
 
     fn send(&mut self, address: A, buffer: &[u8]) -> Result<usize, Infallible> {

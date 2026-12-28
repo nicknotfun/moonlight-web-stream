@@ -1,5 +1,9 @@
-use std::fmt::{self, Display};
+use std::{
+    fmt::{self, Display},
+    time::Duration,
+};
 
+use moonlight_common::proto::stream::control::stream::ControlRtt;
 use moonlight_common::types::{
     server::ServerState,
     video::{ColorSpace, VideoFormats},
@@ -418,11 +422,34 @@ impl Display for RtcIceServer {
 pub enum StreamStatsServerboundMessage {
     Ping(u32),
 }
+
+/// Both transports report the same control ACK measurements in milliseconds.
+#[derive(Serialize, Deserialize, Debug, TS, Clone, Copy)]
+#[ts(export, export_to = EXPORT_PATH)]
+pub struct RelayRtt {
+    pub rtt_ms: f64,
+    pub rtt_variance_ms: f64,
+    pub rtt_median_ms: f64,
+    pub rtt_p95_ms: f64,
+}
+
+impl From<ControlRtt> for RelayRtt {
+    fn from(sample: ControlRtt) -> Self {
+        let ms = |d: Duration| d.as_micros() as f64 / 1000.0;
+        Self {
+            rtt_ms: ms(sample.latest),
+            rtt_variance_ms: ms(sample.deviation),
+            rtt_median_ms: ms(sample.median),
+            rtt_p95_ms: ms(sample.p95),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, TS)]
 #[ts(export, export_to = EXPORT_PATH)]
 pub enum StreamStatsClientboundMessage {
     Pong(u32),
-    RelayRtt { rtt_ms: u32, rtt_variance_ms: u32 },
+    RelayRtt(RelayRtt),
 }
 
 ts_consts!(

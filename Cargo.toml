@@ -88,3 +88,11 @@ unused_crate_dependencies = "warn"
 too_many_arguments = "allow"
 unwrap_used = "warn"
 todo = "warn"
+
+# Keep the relay's wire protocol in sync with the locked Moonlight revision.
+[patch."https://github.com/MrCreativ3001/moonlight-common-rust.git"]
+moonlight-common-proto = { path = "vendor/moonlight-common-proto" }
+moonlight-common-tokio = { path = "vendor/moonlight-common-tokio" }
+
+[patch.crates-io]
+rusty_enet = { path = "vendor/rusty_enet" }

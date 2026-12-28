@@ -5,7 +5,7 @@ use moonlight_common_proto::{
         audio::stream::{AudioStream, AudioStreamEvent},
         control::{
             input_batcher::ClientInputEvent,
-            stream::{ControlStream, ControlStreamEvent},
+            stream::{ControlRtt, ControlStream, ControlStreamEvent},
         },
         microphone::foundation::FoundationMicStream,
         video::stream::{VideoStream, VideoStreamEvent},
@@ -253,6 +253,10 @@ impl MoonlightStream {
     }
     pub fn video_setup(&self) -> VideoSetup {
         self.video_setup
+    }
+
+    pub fn control_rtt(&self) -> Option<ControlRtt> {
+        self.control_stream.stream().control_rtt()
     }
 
     pub fn estimated_rtt(&self) -> Result<EstimatedRttInfo, Error> {

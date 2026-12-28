@@ -67,7 +67,7 @@ test("a renderer failure leaves transport stats intact and old values are remove
     assert.equal(reports.at(-1), null)
 })
 
-test("sample p95 uses the last 30 seconds and resets when stats are turned off", async t => {
+test("sample median and p95 use the last 30 seconds and reset when stats are turned off", async t => {
     const { stats, reports, advance } = fixture(t)
     let now = 0
     t.mock.method(performance, "now", () => now)
@@ -80,15 +80,34 @@ test("sample p95 uses the last 30 seconds and resets when stats are turned off",
         await advance()
     }
     assert.equal(reports.at(-1).transport.clientRttP95Ms, 19)
+    assert.equal(reports.at(-1).transport.clientRttMedianMs, 10.5)
     now += 30000
     await advance()
     assert.equal(reports.at(-1).transport.clientRttP95Ms, undefined)
+    assert.equal(reports.at(-1).transport.clientRttMedianMs, undefined)
     for (let i = 1; i < 20; i++) await advance()
     assert.equal(reports.at(-1).transport.clientRttP95Ms, 39)
+    await advance()
+    assert.equal(reports.at(-1).transport.clientRttMedianMs, 31)
     stats.toggle()
     stats.toggle()
     await advance(0)
     assert.equal(reports.at(-1).transport.clientRttP95Ms, undefined)
+    assert.equal(reports.at(-1).transport.clientRttMedianMs, undefined)
+})
+
+test("host RTT and 30-second summaries keep submillisecond precision on both transports", () => {
+    const transport = { hostToRelayRttMs: 0.118, hostToRelayRttVarianceMs: 0.029,
+        hostToRelayRttMedianMs: 0.123, hostToRelayRttP95Ms: 0.325, clientRttMedianMs: 5, clientRttP95Ms: 12 }
+    for (const transportName of ["webrtc", "web_socket"]) {
+        const view = statsView({ video: {}, audio: {}, transportName, transport })
+        const rows = Object.fromEntries(view.rows)
+        const details = Object.fromEntries(view.details)
+        assert.equal(rows["Relay ↔ host RTT"], "0.12 ms")
+        assert.equal(rows["Host median / p95 · 30 s"], "0.12 / 0.33 ms")
+        assert.equal(details["Client median / p95 · 30 s"], "5.0 / 12.0 ms")
+        assert.equal(details["Host RTT deviation"], "0.03 ms")
+    }
 })
 
 test("latency breakdown avoids double counting and suppresses incomplete estimates", () => {

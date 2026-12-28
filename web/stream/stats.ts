@@ -100,6 +100,8 @@ export class StreamStats {
             sorted.length = this.rtts.length
             for (let i = 0; i < sorted.length; i++) sorted[i] = this.rtts[i].value
             sorted.sort((a, b) => a - b)
+            const mid = Math.floor(sorted.length / 2)
+            values.clientRttMedianMs = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
             values.clientRttP95Ms = sorted[Math.ceil(sorted.length * 0.95) - 1]
         }
     }

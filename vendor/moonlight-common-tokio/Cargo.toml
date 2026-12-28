@@ -1,19 +1,19 @@
 [package]
 name = "moonlight-common-tokio"
 edition = "2024"
-version.workspace = true
-license.workspace = true
+version = "0.1.0"
+license = "GPL-3.0-or-later"
 
 [dependencies]
-moonlight-common-types.workspace = true
-moonlight-common-proto.workspace = true
-moonlight-common-crypto.workspace = true
+moonlight-common-types = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a61d76c01a406cfc68dfa88cdeb2e653600089cd", default-features = false }
+moonlight-common-proto = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a61d76c01a406cfc68dfa88cdeb2e653600089cd", default-features = false }
+moonlight-common-crypto = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a61d76c01a406cfc68dfa88cdeb2e653600089cd", default-features = false }
 
-tracing.workspace = true
-thiserror.workspace = true
+tracing = "0.1.44"
+thiserror = "2.0.18"
 
-bytes.workspace = true
-uuid.workspace = true
+bytes = "1.12.0"
+uuid = { version = "1.23.4", features = ["v4", "js"] }
 
 pin-project-lite = "0.2"
 tokio = { version = "1.54.2", default-features = false, features = [
@@ -29,6 +29,3 @@ socket2 = "0.6.5"
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["full"] }
-
-[lints]
-workspace = true

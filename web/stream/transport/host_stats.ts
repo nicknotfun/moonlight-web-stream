@@ -5,7 +5,7 @@ const HOST_MAX_AGE_MS = 3000
 export class HostStats {
     private attempted = false
     private channel: RTCDataChannel | null = null
-    private latest: { rtt: number, variance: number, processing?: number, time: number } | null = null
+    private latest: { rtt: number, variance: number, median: number, p95: number, processing?: number, time: number } | null = null
 
     sample(peer: RTCPeerConnection, now = performance.now()): Record<string, number> {
         if (peer.connectionState !== "connected") {
@@ -20,6 +20,8 @@ export class HostStats {
         if (age < 0 || age >= HOST_MAX_AGE_MS) return {}
         const report: Record<string, number> = {
             hostToRelayRttMs: sample.rtt,
+            hostToRelayRttMedianMs: sample.median,
+            hostToRelayRttP95Ms: sample.p95,
             hostToRelayRttVarianceMs: sample.variance
         }
         if (sample.processing != null) report.hostProcessingMs = sample.processing
@@ -48,9 +50,10 @@ export class HostStats {
             if (this.channel !== channel || peer.connectionState !== "connected" || channel.readyState !== "open") return
             if (typeof data !== "string" || data.length > 256) return
             try {
-                const { rtt_ms: rtt, rtt_variance_ms: variance, host_processing_ms: processing } = JSON.parse(data)
-                if (Number.isFinite(rtt) && rtt >= 0 && Number.isFinite(variance) && variance >= 0) {
-                    this.latest = { rtt, variance, time: performance.now() }
+                const { rtt_ms: rtt, rtt_variance_ms: variance, rtt_median_ms: median,
+                    rtt_p95_ms: p95, host_processing_ms: processing } = JSON.parse(data)
+                if ([rtt, variance, median, p95].every(ms => Number.isFinite(ms) && ms >= 0) && p95 >= median) {
+                    this.latest = { rtt, variance, median, p95, time: performance.now() }
                     if (Number.isFinite(processing) && processing >= 0) this.latest.processing = processing
                 }
             } catch {

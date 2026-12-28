@@ -293,13 +293,16 @@ impl<S: Socket> Peer<S> {
     /// acknowledgement.
     #[must_use]
     pub fn round_trip_time(&self) -> Duration {
-        Duration::from_millis(u64::from(unsafe { (*self.0).round_trip_time }))
+        unsafe { (*self.0).precise_rtt }.map_or_else(
+            || Duration::from_millis(u64::from(unsafe { (*self.0).round_trip_time })),
+            |rtt| rtt.mean,
+        )
     }
 
-    /// Round trip time (RTT) variance. See [`Peer::round_trip_time`].
+    /// Smoothed absolute RTT deviation. See [`Peer::round_trip_time`].
     #[must_use]
     pub fn round_trip_time_variance(&self) -> Duration {
-        Duration::from_millis(u64::from(unsafe { (*self.0).round_trip_time_variance }))
+        unsafe { (*self.0).precise_rtt }.map_or(Duration::ZERO, |rtt| rtt.deviation)
     }
 
     /// Address of the remote peer, or [`None`] if this peer has never been connected.

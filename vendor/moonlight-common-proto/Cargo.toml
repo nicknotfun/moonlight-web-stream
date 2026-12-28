@@ -1,24 +1,24 @@
 [package]
 name = "moonlight-common-proto"
 edition = "2024"
-version.workspace = true
-license.workspace = true
+version = "0.1.0"
+license = "GPL-3.0-or-later"
 
 [dependencies]
-moonlight-common-internal.workspace = true
-moonlight-common-types.workspace = true
-moonlight-common-crypto.workspace = true
+moonlight-common-internal = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a61d76c01a406cfc68dfa88cdeb2e653600089cd", default-features = false }
+moonlight-common-types = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a61d76c01a406cfc68dfa88cdeb2e653600089cd", default-features = false }
+moonlight-common-crypto = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a61d76c01a406cfc68dfa88cdeb2e653600089cd", default-features = false }
 
-thiserror.workspace = true
-tracing.workspace = true
+thiserror = "2.0.18"
+tracing = "0.1.44"
 
-bitflags.workspace = true
-uuid.workspace = true
-bytes.workspace = true
+bitflags = "2.9.1"
+uuid = { version = "1.23.4", features = ["v4", "js"] }
+bytes = "1.12.0"
 
-smallvec.workspace = true
-hex.workspace = true
-pem.workspace = true
+smallvec = "1.15.1"
+hex = "0.4.3"
+pem = "4.0.0"
 
 # Http
 http = { version = "1.6.0", default-features = false, features = ["std"] }
@@ -30,8 +30,5 @@ fec-rs = { version = "0.1.0", features = ["parallel"] }
 rusty_enet = "0.4.0"
 
 [dev-dependencies]
-moonlight-common-rustcrypto.workspace = true
-tracing-subscriber.workspace = true
-
-[lints]
-workspace = true
+moonlight-common-rustcrypto = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a61d76c01a406cfc68dfa88cdeb2e653600089cd", default-features = false }
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }

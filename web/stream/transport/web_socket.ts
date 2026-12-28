@@ -100,8 +100,7 @@ export class WebSocketTransport implements Transport {
                 if ("Pong" in message.Stats) {
                     this.stats.pong(message.Stats.Pong)
                 } else if ("RelayRtt" in message.Stats) {
-                    const relayRtt = message.Stats.RelayRtt
-                    this.stats.relayRtt(relayRtt.rtt_ms, relayRtt.rtt_variance_ms)
+                    this.stats.relayRtt(message.Stats.RelayRtt)
                 }
             } else if ("HostError" in message) {
                 this.logger?.debug(`Host failed with code ${message.HostError.code}`, { type: "fatalDescription" })

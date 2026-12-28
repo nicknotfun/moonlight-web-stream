@@ -27,13 +27,15 @@ Open the stream sidebar and select **Stats**. Choose **Stats details** for the r
 | --- | --- |
 | WebRTC path | The selected ICE candidate types run from browser to relay. `host` means a local interface, `srflx` a server-reflexive address, `prflx` a peer-reflexive address and `relay` a TURN allocation. The panel excludes addresses. |
 | Client ↔ relay RTT | WebRTC uses the selected candidate pair’s [latest STUN round trip](https://developer.mozilla.org/en-US/docs/Web/API/RTCIceCandidatePairStats/currentRoundTripTime). WebSocket uses a matched ping and pong, which includes any reverse proxy and queuing on that connection. |
-| Relay ↔ host RTT | Moonlight’s smoothed control-channel RTT to the host, sampled in whole milliseconds. The variance field is the control protocol’s variation estimate. |
+| Relay ↔ host RTT | Latest measured time between dispatching a reliable control command and processing its matching host acknowledgment. This includes local scheduling. Values below one millisecond show two decimal places. |
+| Host median / p95 · 30 s | Median and nearest-rank 95th percentile of control RTTs over the last 30 seconds, up to 65,536 samples per connection. The window builds from the first sample and excludes retransmitted commands. |
+| Host RTT deviation | Smoothed absolute deviation of the control RTT in milliseconds. |
 | Host processing | Mean of the available Sunshine frame timings in the previous WebRTC reporting interval. Only appears when the host supplies it. |
 | Jitter | Variation in inbound video packet arrival times. Compare spikes with buffer growth and freezes. |
 | Buffer / decode | Mean [jitter buffer residence](https://developer.mozilla.org/en-US/docs/Web/API/RTCInboundRtpStreamStats/jitterBufferDelay) per emitted video frame and decoder time per decoded frame. |
 | Receive to decode | Mean time from a frame’s first RTP packet arriving at the browser through decoding. It already includes buffering and decoding, as described in [the processing delay definition](https://developer.mozilla.org/en-US/docs/Web/API/RTCInboundRtpStreamStats/totalProcessingDelay). |
 | Loss / dropped frames | Video packet loss percentage during the sample interval, followed by the browser’s cumulative dropped frames for the current stream. A frame and a packet are different units. |
-| Client RTT p95 | The 95th percentile of client RTT readings during the last 30 seconds, shown after 20 samples. A browser may reuse its previous RTT for several samples. |
+| Client median / p95 · 30 s | Median and 95th percentile of client RTT readings during the last 30 seconds, shown after 20 samples. A browser may reuse its previous RTT for several samples. |
 | Mouse lock | Current lock result and relative sensitivity. This row appears while captured. |
 | Moves / sends per s | Relative movement reports entering the WebRTC sender and packets it submitted per second. Counts follow browser coalescing and sensitivity rounding. They do not measure the mouse hardware polling rate. |
 | Move wait · avg / max | Mean and peak time the oldest movement in each sent batch waited in the browser queue during this sample. Excludes network and video delay. Stale batches dropped under pressure do not contribute. |
@@ -66,6 +68,10 @@ To reproduce the local comparisons, run `npm test` for simulated WebRTC timing a
 The recommended build accepts HTTP/1.1 and WebSocket upgrades on the private origin. Use [HAProxy HTTP/2 over TLS](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/protocol-support/http/) for the browser and, where present, the authenticated connection between proxies. Offer `h2,http/1.1` via ALPN for normal requests. Route [WebSocket upgrades](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/protocol-support/websocket/) over HTTP/1.1 unless every hop supports the same extended CONNECT protocol. Apply identical authentication, origin checks and certificate verification to both paths. WebRTC media uses its own transport.
 
 The optional `http2` Cargo feature enables native [Actix HTTP/2](https://docs.rs/actix-web/latest/actix_web/struct.HttpServer.html) for direct TLS deployments. The current Actix dependency selects `h2` 0.3.27, which is covered by [RUSTSEC-2026-0258](https://rustsec.org/advisories/RUSTSEC-2026-0258.html). Keep this feature off for production pending a patched compatible dependency. It remains in the lockfile. Inspect the actual build with `cargo tree --locked -e normal`.
+
+## Relay timing dependencies
+
+The server uses local Cargo patches for [Moonlight protocol and Tokio](https://github.com/MrCreativ3001/moonlight-common-rust/tree/a61d76c01a406cfc68dfa88cdeb2e653600089cd) and [rusty_enet 0.4.1](https://crates.io/crates/rusty_enet/0.4.1). The original sources and licenses are in `vendor/`. The server reads a monotonic clock on dispatch and ACK reception. ENet keeps sub-millisecond values through smoothing and rounds only for its protocol timers. Overlay measurements use the original samples. No extra network probes are sent. When updating Moonlight, rebase these patches alongside the pinned revision.
 
 ## Build and verify
 

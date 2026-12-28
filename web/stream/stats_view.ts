@@ -12,6 +12,14 @@ function ms(value: StatValue) {
     return number(value, " ms")
 }
 
+function rttMs(value: StatValue, suffix = " ms") {
+    return number(value, suffix, typeof value === "number" && value < 1 ? 2 : 1)
+}
+
+function percentiles(median: StatValue, p95: StatValue) {
+    return rttMs(median, "") + " / " + rttMs(p95)
+}
+
 function count(value: StatValue) {
     return number(value, "", 0)
 }
@@ -23,9 +31,12 @@ export function statsView(data: StreamStatsData, expanded = true) {
     const rtc = data.transportName === "webrtc"
     const rtt = rtc ? t.networkRttMs : t.relayToClientRttMs
     const rows: Row[] = [
-        ["Client ↔ relay RTT", ms(rtt)],
-        ["Relay ↔ host RTT", ms(t.hostToRelayRttMs)]
+        ["Client ↔ relay RTT", rttMs(rtt)],
+        ["Relay ↔ host RTT", rttMs(t.hostToRelayRttMs)]
     ]
+    if (t.hostToRelayRttMedianMs != null && t.hostToRelayRttP95Ms != null) {
+        rows.push(["Host median / p95 · 30 s", percentiles(t.hostToRelayRttMedianMs, t.hostToRelayRttP95Ms)])
+    }
     if (rtc) {
         if (t.hostProcessingMs != null) rows.push(["Host processing", ms(t.hostProcessingMs)])
         rows.push(
@@ -48,7 +59,7 @@ export function statsView(data: StreamStatsData, expanded = true) {
                 rows.push(["RTTs + receive", ms(partial)])
             }
         } else {
-            rows.push(["Combined network RTT", ms(network)])
+            rows.push(["Combined network RTT", rttMs(network)])
         }
     }
 
@@ -64,8 +75,8 @@ export function statsView(data: StreamStatsData, expanded = true) {
 function detailRows(data: StreamStatsData, rtc: boolean) {
     const t = data.transport
     const details: Row[] = [
-        ["Client RTT p95 · 30 s", ms(t.clientRttP95Ms)],
-        ["Host RTT variance", ms(t.hostToRelayRttVarianceMs)],
+        ["Client median / p95 · 30 s", percentiles(t.clientRttMedianMs, t.clientRttP95Ms)],
+        ["Host RTT deviation", rttMs(t.hostToRelayRttVarianceMs)],
         ["Audio", number(t.audioBitrateKbps, " kbps", 0)]
     ]
     if (rtc) {

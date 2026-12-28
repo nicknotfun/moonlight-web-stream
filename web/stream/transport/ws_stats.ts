@@ -6,9 +6,10 @@ const PING_TIMEOUT_MS = 2000
 const MAX_SAMPLE_GAP_MS = 5000
 
 type Measurement = { time: number, rtt: number }
+type RelayRtt = { rtt_ms: number, rtt_variance_ms: number, rtt_median_ms: number, rtt_p95_ms: number }
 
 export class WebSocketStats {
-    private host: (Measurement & { variance: number }) | null = null
+    private host: (Measurement & { variance: number, median: number, p95: number }) | null = null
     private client: Measurement | null = null
     private pending: { id: number, sent: number } | null = null
     private nextId = 0
@@ -39,9 +40,10 @@ export class WebSocketStats {
         }
     }
 
-    relayRtt(rtt: number, variance: number, time = performance.now()) {
-        if (Number.isFinite(rtt) && rtt >= 0 && Number.isFinite(variance) && variance >= 0) {
-            this.host = { rtt, variance, time }
+    relayRtt(sample: RelayRtt, time = performance.now()) {
+        const { rtt_ms: rtt, rtt_variance_ms: variance, rtt_median_ms: median, rtt_p95_ms: p95 } = sample
+        if ([rtt, variance, median, p95].every(ms => Number.isFinite(ms) && ms >= 0) && p95 >= median) {
+            this.host = { rtt, variance, median, p95, time }
         }
     }
 
@@ -69,8 +71,10 @@ export class WebSocketStats {
         this.start = now
         this.frames = this.videoBytes = this.audioBytes = 0
 
-        if (this.host && now - this.host.time < HOST_MAX_AGE_MS) {
+        if (this.host && now >= this.host.time && now - this.host.time < HOST_MAX_AGE_MS) {
             stats.hostToRelayRttMs = this.host.rtt
+            stats.hostToRelayRttMedianMs = this.host.median
+            stats.hostToRelayRttP95Ms = this.host.p95
             stats.hostToRelayRttVarianceMs = this.host.variance
         }
         if (this.client && now - this.client.time < PING_TIMEOUT_MS) {
