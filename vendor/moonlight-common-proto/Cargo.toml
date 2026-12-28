@@ -1,0 +1,37 @@
+[package]
+name = "moonlight-common-proto"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+moonlight-common-internal.workspace = true
+moonlight-common-types.workspace = true
+moonlight-common-crypto.workspace = true
+
+thiserror.workspace = true
+tracing.workspace = true
+
+bitflags.workspace = true
+uuid.workspace = true
+bytes.workspace = true
+
+smallvec.workspace = true
+hex.workspace = true
+pem.workspace = true
+
+# Http
+http = { version = "1.6.0", default-features = false, features = ["std"] }
+httparse = { version = "1.10.1", default-features = false, features = ["std"] }
+
+# Stream
+sans-io-time = "0.2.0"
+fec-rs = { version = "0.1.0", features = ["parallel"] }
+rusty_enet = "0.4.0"
+
+[dev-dependencies]
+moonlight-common-rustcrypto.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

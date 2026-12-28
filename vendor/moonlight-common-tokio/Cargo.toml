@@ -1,0 +1,34 @@
+[package]
+name = "moonlight-common-tokio"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+moonlight-common-types.workspace = true
+moonlight-common-proto.workspace = true
+moonlight-common-crypto.workspace = true
+
+tracing.workspace = true
+thiserror.workspace = true
+
+bytes.workspace = true
+uuid.workspace = true
+
+pin-project-lite = "0.2"
+tokio = { version = "1.54.2", default-features = false, features = [
+    "rt",
+    "io-util",
+    "net",
+    "sync",
+    "time",
+    "macros",
+] }
+
+socket2 = "0.6.5"
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["full"] }
+
+[lints]
+workspace = true
