@@ -31,6 +31,13 @@ use crate::{
     app::AppError,
 };
 
+// The RTP writer may block on the peer's driver. Keep about 50–100 ms of
+// pending media at normal rates, without backpressuring input or the host.
+// Tokio broadcast rings round up to powers of two and evict the oldest item.
+pub(super) fn media_queue_capacity(frames_per_second: u32) -> usize {
+    (frames_per_second.div_ceil(20).clamp(2, 32) as usize).next_power_of_two()
+}
+
 pub async fn webrtc_loop(
     stream: &mut MoonlightStream,
     _peer: &dyn PeerConnection,
@@ -48,7 +55,7 @@ pub async fn webrtc_loop(
     let mut last_key_states = CompactKeyStates::default();
     let mut stats: Option<StatsChannel> = None;
 
-    let mut moonlight_disconnected = false;
+    let mut control_open = true;
     let mut peer_was_disconnected = true;
     loop {
         if !stream.is_alive() {
@@ -70,8 +77,16 @@ pub async fn webrtc_loop(
                 peer_was_disconnected = false;
             }
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                // Stop the writers and disconnect once. Re-entering select! here
+                // can spin on an already closed channel or a persistent host error.
+                drop(audio_channel);
+                drop(video_channel);
                 let _ = stream.disconnect();
-                moonlight_disconnected = true;
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while stream.is_alive() && stream.drive().await.is_ok() {}
+                })
+                .await;
+                break;
             }
             _ => {
                 peer_was_disconnected = true;
@@ -105,10 +120,6 @@ pub async fn webrtc_loop(
                 }
             }
             result = stream.drive() => {
-                if moonlight_disconnected {
-                    continue;
-                }
-
                 let event = result?;
 
                 match event {
@@ -137,6 +148,9 @@ pub async fn webrtc_loop(
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
                         if let ControlPacket::ServerTermination { .. } = &packet {
+                            if !control_open {
+                                return Ok(());
+                            }
                             info!("relaying host termination to browser");
                             control_channel.send(packet);
 
@@ -166,14 +180,14 @@ pub async fn webrtc_loop(
 
                 match event {
                     VideoChannelEvent::SignalIdr => {
-                        debug!("requesting idr because the webrtc client requested it");
+                        debug!("requesting idr for webrtc video recovery");
                         if let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
                             warn!(error = %err, "failed to send idr");
                         }
                     }
                 }
             }
-            result = control_channel.drive() => {
+            result = control_channel.drive(), if control_open => {
                 let event = result?;
 
                 match event {
@@ -209,6 +223,7 @@ pub async fn webrtc_loop(
                         }
                     },
                     ControlChannelEvent::Closed => {
+                        control_open = false;
                         info!("control channel closed");
                     },
                 }

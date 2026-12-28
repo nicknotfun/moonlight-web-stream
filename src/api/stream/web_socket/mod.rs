@@ -30,17 +30,20 @@ use moonlight_common::{
         audio::AudioConfig,
         connection::{EncryptionFlags, MoonlightStreamSettings, StreamingConfig},
         control::{
-            ActiveGamepads,
+            ActiveGamepads, EstimatedRttInfo,
             packet::{ControlPacket, ControlPacketConfig, PacketDirection},
         },
         error::Error as MoonlightError,
-        video::{ColorRange, ColorSpace, ServerFrameType, VideoCapabilities, VideoFormats},
+        video::{
+            ColorRange, ColorSpace, ServerFrameType, VideoCapabilities, VideoFormats,
+            VideoFrameBuffer,
+        },
     },
 };
 use tokio::{
     select,
-    sync::mpsc::{UnboundedSender, unbounded_channel},
-    time::{Instant, interval, sleep, timeout},
+    sync::mpsc::{Permit, Receiver, Sender, channel, error::TrySendError},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
 use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, warn};
 
@@ -59,14 +62,30 @@ const IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const REBASE_AFTER: Duration = Duration::from_millis(500);
 /// After resuming, the idr itself briefly raises the delay, so only severe delay drops video again.
 const RESUME_GRACE: Duration = Duration::from_millis(300);
+/// Leave room for the delay controller to shed video and audio first. Even a
+/// stalled socket may keep accumulating control messages, pings and replies.
+const MAX_PENDING_MESSAGES: usize = 512;
 
 mod delay_controller;
 
 enum WsData {
     Ping(Bytes),
     Bytes(Bytes),
-    Video(Bytes),
     Text(String),
+}
+
+async fn write_ws(mut socket: actix_ws::Session, mut receiver: Receiver<WsData>) {
+    while let Some(data) = receiver.recv().await {
+        let result = match data {
+            WsData::Bytes(bytes) => socket.binary(bytes).await,
+            WsData::Text(text) => socket.text(text).await,
+            WsData::Ping(bytes) => socket.ping(&bytes).await,
+        };
+        if result.is_err() {
+            break;
+        }
+    }
+    debug!("stopped web socket sending task");
 }
 
 #[get("/host/stream/web_socket")]
@@ -89,42 +108,18 @@ pub async fn web_socket_stream(
     }
 
     // upgrade connection to web socket connection
-    let (res, mut ws_sender, ws_receiver) = actix_ws::handle(&req, body_stream)?;
+    let (res, ws_sender, ws_receiver) = actix_ws::handle(&req, body_stream)?;
     let session = StreamSession::new(app, auth, user.id());
     let socket = ws_sender.clone();
 
     // Create custom send task
-    let (mut ws_channel_sender, mut ws_channel_receiver) = unbounded_channel();
-    let writer = spawn(
-        async move {
-            while let Some(data) = ws_channel_receiver.recv().await {
-                match data {
-                    WsData::Bytes(bytes) | WsData::Video(bytes) => {
-                        if ws_sender.binary(bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    WsData::Text(text) => {
-                        if ws_sender.text(text).await.is_err() {
-                            break;
-                        }
-                    }
-                    WsData::Ping(bytes) => {
-                        if ws_sender.ping(&bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            debug!("stopped web socket sending task");
-        }
-        .instrument(debug_span!("ws_sender")),
-    );
+    let (ws_channel_sender, ws_channel_receiver) = channel(MAX_PENDING_MESSAGES);
+    let mut writer =
+        spawn(write_ws(ws_sender, ws_channel_receiver).instrument(debug_span!("ws_sender")));
 
     spawn(
         async move {
-            let close_on_revoke = async move {
+            let close_on_revoke = async {
                 // Discard any pending media, even if the writer is backpressured.
                 writer.abort();
                 let _ = timeout(
@@ -135,7 +130,7 @@ pub async fn web_socket_stream(
             };
             match handle_ws(
                 user,
-                &mut ws_channel_sender,
+                &ws_channel_sender,
                 ws_receiver,
                 session,
                 close_on_revoke,
@@ -143,26 +138,28 @@ pub async fn web_socket_stream(
             .await
             {
                 Ok(_) => {}
-                Err(err) => {
-                    if let AppError::Moonlight(MoonlightError::StatusCode { code, reason }) = err {
-                        error!(code, "host rejected web socket stream");
-                        if !send_ws_message(
-                            &mut ws_channel_sender,
-                            WebSocketClientboundMessage::HostError(HostError {
-                                code,
-                                reason: if reason.is_empty() {
-                                    None
-                                } else {
-                                    Some(reason)
-                                },
-                            }),
-                        ) {
-                            debug!("failed to send error back to client");
-                        }
-                    } else {
-                        error!("web socket stream failed");
+                Err(AppError::StreamClosed) => writer.abort(),
+                Err(AppError::Moonlight(MoonlightError::StatusCode { code, reason })) => {
+                    error!(code, "host rejected web socket stream");
+                    if send_ws_message(
+                        &ws_channel_sender,
+                        WebSocketClientboundMessage::HostError(HostError {
+                            code,
+                            reason: (!reason.is_empty()).then_some(reason),
+                        }),
+                    )
+                    .is_err()
+                    {
+                        debug!("failed to send error back to client");
                     }
                 }
+                Err(_) => error!("web socket stream failed"),
+            }
+            // Allow a final host response to drain, but never leave a blocked
+            // writer holding media after the relay task has finished.
+            drop(ws_channel_sender);
+            if timeout(Duration::from_secs(1), &mut writer).await.is_err() {
+                writer.abort();
             }
         }
         .instrument(debug_span!("ws handler")),
@@ -173,7 +170,7 @@ pub async fn web_socket_stream(
 
 async fn handle_ws(
     mut user: AuthenticatedUser,
-    ws_sender: &mut UnboundedSender<WsData>,
+    ws_sender: &Sender<WsData>,
     mut ws_receiver: MessageStream,
     session: StreamSession,
     close_on_revoke: impl Future<Output = ()>,
@@ -328,49 +325,48 @@ async fn handle_ws(
     });
     info!("sending response to client");
 
-    // send response
-    if !send_ws_message(ws_sender, response) {
-        error!("failed to send web socket stream response");
-        return Err(AppError::StreamClosed);
-    }
-
-    // main loop
-    select! {
+    let result = select! {
         biased;
         _ = session.revoked() => {
-            let _ = stream.disconnect();
-            // Drive only the host's shutdown. Do not forward more input or media.
-            let drain = async {
-                while stream.is_alive() && stream.drive().await.is_ok() {}
-            };
-            let _ = tokio::join!(biased; close_on_revoke, timeout(Duration::from_secs(2), drain));
+            tokio::join!(biased; close_on_revoke, disconnect_host(&mut stream));
+            return Ok(());
         }
-        result = ws_loop(ws_sender, ws_receiver, &mut stream, control_config) => {
-            if let Err(err) = result {
-                error!(error = %err, "web socket main loop errored, closing stream");
-            }
-        }
-    }
+        // A failed writer drops the receiver. Stop even if no media is arriving.
+        _ = ws_sender.closed() => Err(AppError::StreamClosed),
+        result = async {
+            send_ws_message(ws_sender, response)?;
+            ws_loop(ws_sender, ws_receiver, &mut stream, control_config).await
+        } => result,
+    };
+    disconnect_host(&mut stream).await;
+    result
+}
 
-    Ok(())
+async fn disconnect_host(stream: &mut MoonlightStream) {
+    if !stream.is_alive() {
+        return;
+    }
+    let _ = stream.disconnect();
+    // Drive only the host's shutdown. Forward no more input or media.
+    let drain = async { while stream.is_alive() && stream.drive().await.is_ok() {} };
+    let _ = timeout(Duration::from_secs(2), drain).await;
 }
 
 async fn ws_loop(
-    ws_sender: &mut UnboundedSender<WsData>,
+    ws_sender: &Sender<WsData>,
     mut ws_receiver: MessageStream,
     stream: &mut MoonlightStream,
     control_config: ControlPacketConfig,
 ) -> Result<(), AppError> {
     let mut relay_stats_ticker = pin!(interval(Duration::from_secs(1)));
-
     let mut ping_ticker = pin!(interval(Duration::from_millis(100)));
+    relay_stats_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ping_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut delay_controller = DelayController::default();
 
-    let mut dropping_video = false; // dropping by default to get rtt
     let mut dropping_video_since: Option<Instant> = None;
     let mut last_idr_request = Instant::now();
     let mut resumed_at = Instant::now();
-    let mut ws_stopped = false;
 
     loop {
         if !stream.is_alive() {
@@ -386,35 +382,19 @@ async fn ws_loop(
 
                 match event {
                     MoonlightStreamEvent::Audio(AudioStreamEvent::OnFrame(frame)) => {
-                        if ws_stopped {
-                            continue;
-                        }
-
-                        let mut buffer = vec![0; 1 + frame.buffer.len()];
-                        buffer[1..].copy_from_slice(&frame.buffer);
-
-                        buffer[0] = WebSocketChannel::AUDIO;
-
                         if matches!(delay_controller.delay_state(Instant::now()), DelayState::Severe) {
                             trace!("dropping audio packet because of congestion");
                             continue;
                         }
 
-                        if ws_sender.send(WsData::Bytes(buffer.into())).is_err() {
-                            warn!("failed to relay audio packet");
-                        }
+                        reserve(ws_sender)?.send(binary_packet(WebSocketChannel::AUDIO, &frame.buffer));
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::SignalIdr) => {
-                        if let Err(err)=  stream.send_raw(ControlPacket::RequestIdr) {
+                        if let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
                             warn!(error = %err, "failed to request idr after the moonlight video stream requested an idr");
                         }
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::OnFrame(frame)) => {
-                        if ws_stopped {
-                            continue;
-                        }
-
-                        // TODO: make frame type from video packet public, 2==Idr
                         let is_idr = frame.metadata.frame_type == ServerFrameType::Idr;
 
                         let now = Instant::now();
@@ -436,7 +416,6 @@ async fn ws_loop(
 
                                 dropping_video_since = None;
                                 resumed_at = now;
-                                dropping_video = false;
                             } else {
                                 // Only request an idr once the queue has drained, an earlier one would be dropped too.
                                 if caught_up && now.duration_since(last_idr_request) >= IDR_REQUEST_INTERVAL {
@@ -456,59 +435,18 @@ async fn ws_loop(
                             warn!(queue_delay = ?delay_controller.queue_delay(now), "web socket client is behind, dropping video until it caught up");
 
                             dropping_video_since = Some(now);
-                            dropping_video = true;
                             continue;
                         }
 
-                        if dropping_video {
-                            continue;
-                        }
-
-                        // Copy frame into buffer
-                        let frame_data_len = frame.buffers.iter().fold(0, |i, frame| i + frame.data.len());
-                        let mut packet_buffer = vec![0; 1 + 5 + frame_data_len];
-
-                        {
-                            let mut pos = 1 + 5;
-                            for buffer in frame.buffers {
-                                let new_pos = pos + buffer.data.len();
-                                packet_buffer[pos..new_pos].copy_from_slice(&buffer.data);
-
-                                pos = new_pos;
-                            }
-                        }
-
-                        // TODO: avoid using payloading and depayloading the frame like this
-                        // Set other metadata of this packet
-                        packet_buffer[0] = WebSocketChannel::VIDEO;
-                        packet_buffer[1] = if is_idr {
-                            1
-                        } else {
-                            0
-                        };
-                        packet_buffer[2..6].copy_from_slice(
-                            &(frame.metadata.timestamp.as_micros() as u32).to_be_bytes(),
-                        );
-
-                        if ws_sender.send(WsData::Video(packet_buffer.into())).is_err() {
-                            warn!("failed to relay video packet");
-                        }
+                        reserve(ws_sender)?.send(video_packet(is_idr, frame.metadata.timestamp, &frame.buffers));
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
-                        let mut buffer = vec![0; ControlPacket::MAX_SIZE + 1];
-
-                        buffer[0] = WebSocketChannel::CONTROL;
-
-                        #[allow(clippy::unwrap_used)]
-                        let packet_len = packet
-                            .serialize(&control_config, buffer[1..].as_mut_array().unwrap())
-                            .unwrap();
-
-                        buffer.truncate(1 + packet_len);
-
-                        if ws_sender.send(WsData::Bytes(buffer.into())).is_err() {
-                            warn!("failed to relay control packet");
-                        }
+                        let mut buffer = [0; ControlPacket::MAX_SIZE];
+                        let Ok(len) = packet.serialize(&control_config, &mut buffer) else {
+                            debug!("skipping unsupported control packet");
+                            continue;
+                        };
+                        reserve(ws_sender)?.send(binary_packet(WebSocketChannel::CONTROL, &buffer[..len]));
                     }
                     _ => {}
                 }
@@ -517,34 +455,16 @@ async fn ws_loop(
             _ = ping_ticker.tick() => {
                 let bytes = delay_controller.on_ping_send(Instant::now());
 
-                if ws_sender.send(WsData::Ping(bytes)).is_err() {
-                    warn!("failed to send ping");
-                }
+                reserve(ws_sender)?.send(WsData::Ping(bytes));
             }
             // relay stats
             _ = relay_stats_ticker.tick() => {
-                let rtt = match stream.estimated_rtt() {
-                    Ok(value) => value,
-                    Err(err) => {
-                        warn!(error = %err, "failed to send rtt to client");
-                        break;
-                    }
-                };
-
-                send_ws_message(
-                    ws_sender,
-                    WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayRtt {
-                        rtt_ms: rtt.rtt.as_millis() as u32,
-                        rtt_variance_ms: rtt.rtt_variance.as_millis() as u32,
-                    })
-                );
+                send_relay_rtt(ws_sender, stream.estimated_rtt())?;
             }
             // Handle incoming ws requests
-            result = ws_receiver.recv(), if !ws_stopped => {
+            result = ws_receiver.recv() => {
                 let Some(Ok(message)) = result else {
-                    ws_stopped = true;
-                    let _ = stream.disconnect();
-                    continue;
+                    return Err(AppError::StreamClosed);
                 };
 
                 match message {
@@ -580,20 +500,15 @@ async fn ws_loop(
                         if let WebSocketServerboundMessage::Stats(StreamStatsServerboundMessage::Ping(id)) =
                             message
                         {
-                            send_ws_message(ws_sender, WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong(id)));
+                            send_ws_message(ws_sender, WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong(id)))?;
                         }
                     }
                     Message::Pong(bytes) => {
                         delay_controller.on_pong_receive(&bytes, Instant::now());
                     }
                     Message::Close(_) => {
-                        // The client closed the web socket. Stop the host stream,
-                        // but keep driving it so the host gets a graceful
-                        // disconnect, and stop relaying video and audio to the
-                        // closed connection.
                         info!("client closed the web socket, stopping the host stream");
-                        ws_stopped = true;
-                        let _ = stream.disconnect();
+                        return Err(AppError::StreamClosed);
                     }
                     _ => {}
                 }
@@ -604,24 +519,63 @@ async fn ws_loop(
     Ok(())
 }
 
-fn send_ws_message(
-    sender: &mut UnboundedSender<WsData>,
-    message: WebSocketClientboundMessage,
-) -> bool {
-    let text = match serde_json::to_string(&message) {
-        Ok(value) => value,
-        Err(err) => {
-            warn!(error = %err, "failed to send web socket message");
-            return false;
+// Never block the Moonlight driver on a slow socket. Reserve before copying
+// frame payloads, and stop a saturated stream instead of losing control packets.
+fn reserve(sender: &Sender<WsData>) -> Result<Permit<'_, WsData>, AppError> {
+    sender.try_reserve().map_err(|err| {
+        if matches!(err, TrySendError::Full(_)) {
+            warn!("web socket writer queue is full, stopping stream");
         }
-    };
+        AppError::StreamClosed
+    })
+}
 
-    if let Err(err) = sender.send(WsData::Text(text)) {
-        warn!(error = %err, "failed to send web socket message");
-        return false;
+fn binary_packet(channel: u8, payload: &[u8]) -> WsData {
+    let mut packet = Vec::with_capacity(1 + payload.len());
+    packet.push(channel);
+    packet.extend_from_slice(payload);
+    WsData::Bytes(packet.into())
+}
+
+fn video_packet(is_idr: bool, timestamp: Duration, buffers: &[VideoFrameBuffer<Bytes>]) -> WsData {
+    let payload_len: usize = buffers.iter().map(|buffer| buffer.data.len()).sum();
+    let mut packet = Vec::with_capacity(6 + payload_len);
+    packet.push(WebSocketChannel::VIDEO);
+    packet.push(u8::from(is_idr));
+    packet.extend_from_slice(&(timestamp.as_micros() as u32).to_be_bytes());
+    for buffer in buffers {
+        packet.extend_from_slice(&buffer.data);
     }
+    WsData::Bytes(packet.into())
+}
 
-    true
+fn send_relay_rtt(
+    sender: &Sender<WsData>,
+    sample: Result<EstimatedRttInfo, MoonlightError>,
+) -> Result<(), AppError> {
+    let Ok(rtt) = sample else {
+        trace!("host RTT unavailable, skipping sample");
+        return Ok(());
+    };
+    send_ws_message(
+        sender,
+        WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayRtt {
+            rtt_ms: rtt.rtt.as_millis() as u32,
+            rtt_variance_ms: rtt.rtt_variance.as_millis() as u32,
+        }),
+    )
+}
+
+fn send_ws_message(
+    sender: &Sender<WsData>,
+    message: WebSocketClientboundMessage,
+) -> Result<(), AppError> {
+    let text = serde_json::to_string(&message).map_err(|err| {
+        warn!(error = %err, "failed to encode web socket message");
+        AppError::StreamClosed
+    })?;
+    reserve(sender)?.send(WsData::Text(text));
+    Ok(())
 }
 
 fn resolve_supported_video_formats(supported_codecs: u32, preferred_codecs: u32) -> VideoFormats {
@@ -637,7 +591,86 @@ fn resolve_supported_video_formats(supported_codecs: u32, preferred_codecs: u32)
 
 #[cfg(test)]
 mod tests {
+    use actix_web::{FromRequest, test::TestRequest};
+    use moonlight_common::types::video::BufferType;
+
     use super::*;
+
+    #[test]
+    fn missing_rtt_skips_only_one_sample() -> Result<(), AppError> {
+        let (sender, mut receiver) = channel(1);
+        send_relay_rtt(&sender, Err(MoonlightError::ConnectionTimeout))?;
+        assert!(receiver.is_empty());
+        send_relay_rtt(
+            &sender,
+            Ok(EstimatedRttInfo {
+                rtt: Duration::from_millis(7),
+                rtt_variance: Duration::from_millis(2),
+            }),
+        )?;
+        let Ok(WsData::Text(text)) = receiver.try_recv() else {
+            panic!("expected a relay RTT sample");
+        };
+        assert_eq!(
+            text,
+            r#"{"Stats":{"RelayRtt":{"rtt_ms":7,"rtt_variance_ms":2}}}"#
+        );
+        Ok(())
+    }
+
+    #[actix_web::test]
+    async fn failed_socket_write_stops_writer_and_signals_producer() -> Result<(), Error> {
+        let req = TestRequest::get()
+            .insert_header(("Upgrade", "websocket"))
+            .insert_header(("Connection", "upgrade"))
+            .insert_header(("Sec-WebSocket-Version", "13"))
+            .insert_header(("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="))
+            .to_http_request();
+        let (response, socket, _) = actix_ws::handle(&req, Payload::extract(&req).await?)?;
+        drop(response); // Drop Actix's output without closing the relay queue.
+        let (sender, receiver) = channel(1);
+        reserve(&sender)?.send(WsData::Ping(Bytes::new()));
+        timeout(Duration::from_secs(1), write_ws(socket, receiver))
+            .await
+            .expect("writer must exit with the sender still alive");
+        assert!(sender.is_closed());
+        assert!(matches!(reserve(&sender), Err(AppError::StreamClosed)));
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_writer_stops_without_waiting_or_overwriting_packets() -> Result<(), AppError> {
+        let (sender, mut receiver) = channel(1);
+        reserve(&sender)?.send(binary_packet(WebSocketChannel::AUDIO, &[7, 8]));
+        assert!(matches!(reserve(&sender), Err(AppError::StreamClosed)));
+        let Ok(WsData::Bytes(bytes)) = receiver.try_recv() else {
+            panic!("expected the queued audio frame");
+        };
+        assert_eq!(&bytes[..], &[WebSocketChannel::AUDIO, 7, 8]);
+        Ok(())
+    }
+
+    #[test]
+    fn video_retains_header_and_fragment_order() {
+        let buffers = [
+            VideoFrameBuffer {
+                buffer_type: BufferType::Sps,
+                data: Bytes::from_static(&[4, 5]),
+            },
+            VideoFrameBuffer {
+                buffer_type: BufferType::PicData,
+                data: Bytes::from_static(&[6]),
+            },
+        ];
+        let timestamp = Duration::from_micros(0x0102_0304);
+        let WsData::Bytes(bytes) = video_packet(true, timestamp, &buffers) else {
+            panic!("expected video data");
+        };
+        assert_eq!(
+            &bytes[..],
+            &[WebSocketChannel::VIDEO, 1, 1, 2, 3, 4, 4, 5, 6]
+        );
+    }
 
     #[test]
     fn preferred_codecs_zero_uses_all_supported_codecs() {

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use moonlight_common::{tokio::MoonlightStream, types::audio::AudioFrame};
@@ -13,22 +13,30 @@ use rtc::{
         rtp_sender::{RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind},
     },
 };
-use tokio::{
-    spawn,
-    sync::mpsc::{UnboundedSender, unbounded_channel},
-};
+use tokio::{spawn, sync::broadcast, task::JoinHandle};
 use tracing::{Instrument, debug_span, info, trace, warn};
 use webrtc::{
     media_stream::track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
     peer_connection::PeerConnection,
 };
 
-use crate::{api::stream::webrtc::opus_codec, app::AppError, random_bytes};
+use crate::{
+    api::stream::webrtc::{opus_codec, stream::media_queue_capacity},
+    app::AppError,
+    random_bytes,
+};
 
 // TODO: add audio over unreliable data channels using AudioStream and AudioPayloader
 
 pub struct AudioChannel {
-    frame_sender: UnboundedSender<AudioFrame<Bytes>>,
+    frame_sender: broadcast::Sender<(Duration, Bytes)>,
+    worker: JoinHandle<()>,
+}
+
+impl Drop for AudioChannel {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
 }
 
 impl AudioChannel {
@@ -69,14 +77,22 @@ impl AudioChannel {
 
         info!(audio_config = ?config, codec = ?codec, "finished audio track setup");
 
-        let (frame_sender, mut frame_receiver) = unbounded_channel::<AudioFrame<Bytes>>();
+        let rate = config.sample_rate.div_ceil(config.samples_per_frame.max(1));
+        let (frame_sender, mut frame_receiver) =
+            broadcast::channel::<(Duration, Bytes)>(media_queue_capacity(rate));
 
-        spawn(
+        let worker = spawn(
             async move {
                 let mut sequence_number = 0u16;
                 let mut negotiated_payload_type: Option<u8> = None;
 
-                while let Some(frame) = frame_receiver.recv().await {
+                loop {
+                    let (frame_time, payload) = match frame_receiver.recv().await {
+                        Ok(frame) => frame,
+                        // Opus can continue at the next timestamp after an overrun.
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     let payload_type = match negotiated_payload_type {
                         Some(pt) => pt,
                         None => {
@@ -115,8 +131,8 @@ impl AudioChannel {
                             }
                         }
                     };
-                    let timestamp = (frame.timestamp.as_millis() * 48) as u32;
-                    trace!(len = ?frame.buffer.len(), timestamp = ?frame.timestamp, payload_type, "audio frame");
+                    let timestamp = (frame_time.as_millis() * 48) as u32;
+                    trace!(len = ?payload.len(), timestamp = ?frame_time, payload_type, "audio frame");
                     sequence_number = sequence_number.wrapping_add(1);
                     // Opus doesn't need any special payloading: https://github.com/webrtc-rs/webrtc/blob/6b94718e23111df28125f96af4b0de8cbb3dfd0d/rtp/src/codecs/opus/mod.rs#L9-L24
                     if let Err(err) = track
@@ -130,7 +146,7 @@ impl AudioChannel {
                                     ssrc,
                                     ..Default::default()
                                 },
-                                payload: frame.buffer,
+                                payload,
                             },
                             &[HeaderExtension::PlayoutDelay(PlayoutDelayExtension {
                                 min_delay: 0,
@@ -146,10 +162,48 @@ impl AudioChannel {
             .instrument(debug_span!("audio frame relay")),
         );
 
-        Ok(Self { frame_sender })
+        Ok(Self {
+            frame_sender,
+            worker,
+        })
     }
 
     pub fn on_frame(&mut self, frame: AudioFrame<Bytes>) {
-        let _ = self.frame_sender.send(frame);
+        let _ = self.frame_sender.send((frame.timestamp, frame.buffer));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_writer_keeps_recent_opus_timestamps_and_stops_on_drop() {
+        let (frame_sender, mut receiver) = broadcast::channel(media_queue_capacity(200));
+        let (guard, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut audio = AudioChannel {
+            frame_sender,
+            worker: spawn(async move {
+                let _guard = guard;
+                std::future::pending().await
+            }),
+        };
+        for index in 0..200 {
+            audio.on_frame(AudioFrame {
+                timestamp: Duration::from_millis(index * 5),
+                buffer: Bytes::from_static(&[1]),
+            });
+        }
+        assert!(matches!(
+            receiver.recv().await,
+            Err(broadcast::error::RecvError::Lagged(184))
+        ));
+        let (timestamp, _) = receiver.recv().await.expect("recent audio");
+        assert_eq!(timestamp, Duration::from_millis(920));
+        drop(audio);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), stopped).await,
+            Ok(Err(_))
+        ));
     }
 }

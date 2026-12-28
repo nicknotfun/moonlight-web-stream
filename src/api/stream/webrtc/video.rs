@@ -1,17 +1,15 @@
-use std::{collections::HashMap, future::pending, mem::swap, sync::Arc};
+use std::{collections::HashMap, mem::swap, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use moonlight_common::{
-    types::video::{SunshineHdrMetadata, VideoFormat, VideoFormats, VideoSetup, frame::VideoFrame},
+    types::video::{
+        FrameType, SunshineHdrMetadata, VideoFormat, VideoFormats, VideoSetup, frame::VideoFrame,
+    },
     webrtc::sdp::Session,
 };
 use rtc::{
     media_stream::MediaStreamTrack,
     peer_connection::configuration::media_engine::{MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC},
-    rtcp::payload_feedbacks::{
-        picture_loss_indication::PictureLossIndication,
-        receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate,
-    },
     rtp::{
         Header, Packet,
         codec::{av1::Av1Payloader, h264::H264Payloader, h265::RTP_OUTBOUND_MTU},
@@ -27,8 +25,9 @@ use rtc::{
     },
 };
 use tokio::{
-    select, spawn,
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{broadcast, mpsc},
+    task::JoinSet,
+    time::Instant,
 };
 use tracing::{Instrument, debug, debug_span, info, warn};
 use webrtc::{
@@ -37,28 +36,76 @@ use webrtc::{
 };
 
 use crate::{
-    api::stream::webrtc::{ext_color_space::ColorSpaceExtension, video::h265::H265Payloader},
+    api::stream::webrtc::{
+        ext_color_space::ColorSpaceExtension, forward_interceptor::is_keyframe_request,
+        stream::media_queue_capacity, video::h265::H265Payloader,
+    },
     app::AppError,
     random_bytes,
 };
 
 mod h265;
+#[cfg(test)]
+mod tests;
 
 pub enum VideoChannelEvent {
     SignalIdr,
 }
 
-enum Message {
-    Frame(VideoFrame),
-    HdrMetadata(Option<SunshineHdrMetadata>),
+// Snapshot metadata with its frame so an eviction cannot lose an HDR change.
+type QueuedFrame = (Arc<VideoFrame>, Option<SunshineHdrMetadata>);
+
+struct FrameReader {
+    queue: broadcast::Receiver<QueuedFrame>,
+    requests: mpsc::Sender<VideoChannelEvent>,
+    waiting_for_idr: bool,
+    last_request: Option<Instant>,
+}
+
+impl FrameReader {
+    fn recover(&mut self) {
+        self.waiting_for_idr = true;
+        // Match Moonlight's IDR retry interval. Don't turn sustained pressure
+        // into an expensive keyframe request on every discarded P-frame.
+        let now = Instant::now();
+        if self
+            .last_request
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            let _ = self.requests.try_send(VideoChannelEvent::SignalIdr);
+            self.last_request = Some(now);
+        }
+    }
+
+    async fn next(&mut self) -> Option<QueuedFrame> {
+        loop {
+            match self.queue.recv().await {
+                Err(broadcast::error::RecvError::Closed) => return None,
+                Err(broadcast::error::RecvError::Lagged(_)) => self.waiting_for_idr = true,
+                Ok(frame) => {
+                    // Never send a delta frame that depends on an evicted frame.
+                    // H.264/HEVC use the parsed bitstream type, AV1 the host type.
+                    if self.waiting_for_idr && frame.0.parsed_frame_type != FrameType::Idr {
+                        self.recover();
+                        continue;
+                    }
+                    self.waiting_for_idr = false;
+                    return Some(frame);
+                }
+            }
+        }
+    }
 }
 
 enum State {
     SelectVideoFormat,
     Panic,
     Sending {
-        frame_sender: UnboundedSender<Message>,
-        event_receiver: UnboundedReceiver<TrackLocalEvent>,
+        frame_sender: broadcast::Sender<QueuedFrame>,
+        hdr_metadata: Option<SunshineHdrMetadata>,
+        event_receiver: mpsc::Receiver<VideoChannelEvent>,
+        // Dropping the channel aborts both tasks, including a blocked writer.
+        _workers: JoinSet<()>,
     },
 }
 
@@ -145,102 +192,44 @@ impl VideoChannel {
 
         debug!(codec = ?format, payload_type, "webrtc video channel codec selected");
 
-        let (frame_sender, mut frame_receiver) = unbounded_channel();
-        let (event_sender, event_receiver) = unbounded_channel();
+        let (frame_sender, queue) = broadcast::channel(media_queue_capacity(setup.redraw_rate));
+        // Multiple feedback packets can wait on the same keyframe.
+        let (event_sender, event_receiver) = mpsc::channel(1);
+        let mut workers = JoinSet::new();
 
-        self.state = State::Sending {
-            frame_sender,
-            event_receiver,
-        };
-
-        spawn({
+        workers.spawn({
             let track = track.clone();
-
+            let event_sender = event_sender.clone();
             async move {
                 while let Some(event) = track.poll().await {
-                    if let Err(err) = event_sender.send(event) {
-                        debug!(error = %err, "stopping event poller");
-                        break;
+                    if let TrackLocalEvent::OnRtcpPacket(packets) = event
+                        && packets.iter().any(is_keyframe_request)
+                    {
+                        let _ = event_sender.try_send(VideoChannelEvent::SignalIdr);
                     }
                 }
             }
             .instrument(debug_span!("video track event poller"))
         });
 
-        spawn(
+        workers.spawn(
             async move {
                 let mut sequence_number = 0u16;
+                let mut frames = FrameReader {
+                    queue,
+                    requests: event_sender,
+                    waiting_for_idr: false,
+                    last_request: None,
+                };
 
-                let mut hdr_metadata = None;
-
-                while let Some(message) = frame_receiver.recv().await {
-                    let mut frame = match message {
-                        Message::HdrMetadata(metadata) => {
-                            hdr_metadata = metadata;
-                            continue;
-                        }
-                        Message::Frame(frame) => frame,
-                    };
-
+                while let Some((frame, hdr_metadata)) = frames.next().await {
                     let timestamp =
                         (frame.metadata.timestamp.as_millis() * clock_rate as u128 / 1000) as u32;
-
-                    let mut payloads = Vec::with_capacity(10);
-
-                    // Create RTP Packets based on codec
-                    match format {
-                        // H264 / H265
-                        VideoFormat::H264
-                        | VideoFormat::H264High8_444
-                        | VideoFormat::H265
-                        | VideoFormat::H265Main10
-                        | VideoFormat::H265Rext8_444
-                        | VideoFormat::H265Rext10_444 => {
-                            // Each buffer is one nalu, beginning with start code
-                            for buffer in &frame.buffers {
-                                // strip start code
-                                let data = if buffer.data.starts_with(&[0, 0, 1]) {
-                                    &buffer.data[3..]
-                                } else if buffer.data.starts_with(&[0, 0, 0, 1]) {
-                                    &buffer.data[4..]
-                                } else {
-                                    warn!(len = buffer.data.len(), "got h264 or h265 annex b data without a 3 or 4 byte start code");
-                                    &buffer.data
-                                };
-
-                                let nal_payloads = payloader
-                                    .payload(RTP_OUTBOUND_MTU - 12, &Bytes::copy_from_slice(data))
-                                    .expect("failed to payload frame");
-
-                                payloads.extend(nal_payloads);
-                            }
-                        }
-                        VideoFormat::Av1Main8
-                        | VideoFormat::Av1Main10
-                        | VideoFormat::Av1High8_444
-                        | VideoFormat::Av1High10_444 => {
-                            // Put all buffers inside one array and let the payloader payload
-                            let full_frame = if frame.buffers.len() == 1 {
-                                // fast path
-                                #[allow(clippy::unwrap_used)]
-                                frame.buffers.remove(0).data
-                            } else {
-                                let mut full_frame = BytesMut::new();
-
-                                for buffer in &frame.buffers {
-                                    full_frame.extend_from_slice(&buffer.data);
-                                }
-
-                                full_frame.freeze()
-                            };
-
-                            let nal_payloads = payloader
-                                .payload(RTP_OUTBOUND_MTU, &full_frame)
-                                .expect("failed to payload frame");
-
-                            payloads.extend(nal_payloads);
-                        }
-                    }
+                    let Ok(payloads) = packetize(&frame, format, &mut *payloader) else {
+                        frames.recover();
+                        continue;
+                    };
+                    drop(frame);
 
                     let len = payloads.len();
                     for (i, payload) in payloads.into_iter().enumerate() {
@@ -270,7 +259,8 @@ impl VideoChannel {
                                 })]
                             };
 
-                        if let Err(err) = track.write_rtp_with_extensions(
+                        if let Err(err) = track
+                            .write_rtp_with_extensions(
                                 Packet {
                                     header: Header {
                                         version: 2,
@@ -289,12 +279,21 @@ impl VideoChannel {
                             .await
                         {
                             warn!(error = %err, "failed to send video packet");
+                            frames.recover();
+                            break;
                         }
                     }
                 }
             }
             .instrument(debug_span!("video frame relay")),
         );
+
+        self.state = State::Sending {
+            frame_sender,
+            hdr_metadata: None,
+            event_receiver,
+            _workers: workers,
+        };
 
         info!(codec = ?format, "finished video track setup");
 
@@ -306,54 +305,69 @@ impl VideoChannel {
             State::SelectVideoFormat | State::Panic => {
                 panic!("VideoChannel is in an invalid state")
             }
-            State::Sending { frame_sender, .. } => {
-                let _ = frame_sender.send(Message::Frame(frame));
+            State::Sending {
+                frame_sender,
+                hdr_metadata,
+                ..
+            } => {
+                let _ = frame_sender.send((Arc::new(frame), *hdr_metadata));
             }
         }
     }
 
     pub fn set_hdr_enabled(&mut self, _enabled: bool, metadata: Option<SunshineHdrMetadata>) {
-        match &mut self.state {
-            State::SelectVideoFormat | State::Panic => {
-                panic!("VideoChannel is in an invalid state")
-            }
-            State::Sending { frame_sender, .. } => {
-                let _ = frame_sender.send(Message::HdrMetadata(metadata));
-            }
-        }
+        let State::Sending { hdr_metadata, .. } = &mut self.state else {
+            panic!("VideoChannel is in an invalid state");
+        };
+        *hdr_metadata = metadata;
     }
 
     pub async fn drive(&mut self) -> Result<VideoChannelEvent, AppError> {
-        loop {
-            let State::Sending { event_receiver, .. } = &mut self.state else {
-                panic!("VideoChannel is in an invalid state");
+        let State::Sending { event_receiver, .. } = &mut self.state else {
+            panic!("VideoChannel is in an invalid state");
+        };
+        event_receiver.recv().await.ok_or(AppError::StreamClosed)
+    }
+}
+
+fn packetize(
+    frame: &VideoFrame,
+    format: VideoFormat,
+    payloader: &mut dyn Payloader,
+) -> Result<Vec<Bytes>, webrtc::error::Error> {
+    if format.contained_in(VideoFormats::MASK_H264 | VideoFormats::MASK_H265) {
+        let mut payloads = Vec::new();
+        for buffer in &frame.buffers {
+            // Each buffer already owns a complete Annex B NAL. Share its bytes
+            // with the codec instead of copying every frame before fragmentation.
+            let offset = if buffer.data.starts_with(&[0, 0, 1]) {
+                3
+            } else if buffer.data.starts_with(&[0, 0, 0, 1]) {
+                4
+            } else {
+                warn!(len = buffer.data.len(), "missing annex b start code");
+                0
             };
-
-            select! {
-                // This function seems cancel safe
-                result = event_receiver.recv(), if !event_receiver.is_closed() => {
-                    let Some(event) = result else {
-                        continue;
-                    };
-
-                    if let TrackLocalEvent::OnRtcpPacket(packets) = event {
-                        for packet in packets {
-                            let packet = packet.as_any();
-
-                            if packet.downcast_ref::<PictureLossIndication>().is_some() {
-                                debug!("got picture loss indication, set need idr flag");
-                                return Ok(VideoChannelEvent::SignalIdr);
-                            } else if let Some(ReceiverEstimatedMaximumBitrate { .. }) =
-                                packet.downcast_ref::<ReceiverEstimatedMaximumBitrate>()
-                            {
-                                // TODO
-                            }
-                        }
-                    }
-                },
-                _ = pending::<()>() => unreachable!(),
+            let data = buffer.data.slice(offset..);
+            let parts = payloader.payload(RTP_OUTBOUND_MTU - 12, &data)?;
+            if payloads.is_empty() {
+                // Most frames have one picture NAL. Reuse its packet vector.
+                payloads = parts;
+            } else {
+                payloads.extend(parts);
             }
         }
+        Ok(payloads)
+    } else if frame.buffers.len() == 1 {
+        payloader.payload(RTP_OUTBOUND_MTU, &frame.buffers[0].data)
+    } else {
+        // AV1 needs one contiguous bitstream.
+        let len = frame.buffers.iter().map(|b| b.data.len()).sum();
+        let mut full_frame = BytesMut::with_capacity(len);
+        for buffer in &frame.buffers {
+            full_frame.extend_from_slice(&buffer.data);
+        }
+        payloader.payload(RTP_OUTBOUND_MTU, &full_frame.freeze())
     }
 }
 
