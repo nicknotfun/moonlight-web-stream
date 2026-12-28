@@ -134,6 +134,29 @@ test("hidden tabs suspend polling, discard pending reports and resume only if en
     assert.equal(calls, 2)
 })
 
+test("details distinguish player state from decoded audio level and concealment", t => {
+    const { data, root, rows } = overlayFixture(t)
+    data.audio.playbackState = "Blocked"
+    Object.assign(data.transport, { audioRms: 0.5, audioConcealedPercent: 2.5 })
+    renderStats(root, data)
+    assert.equal(rows().Playback, undefined)
+    setStatsExpanded(root, true)
+    assert.equal(rows().Playback, "Blocked")
+    assert.equal(rows()["Decoded audio"], "-6.0 dBFS")
+    assert.equal(rows()["Audio concealed"], "2.5%")
+    data.audio.playbackState = "Playing"
+    data.transport.audioRms = 0
+    data.transport.audioConcealedPercent = 0
+    renderStats(root, data)
+    assert.equal(rows().Playback, "Playing")
+    assert.equal(rows()["Decoded audio"], "Silence")
+    assert.equal(rows()["Audio concealed"], undefined)
+    data.transportName = "websocket"
+    renderStats(root, data)
+    assert.equal(rows().Playback, "Playing")
+    assert.equal(rows()["Decoded audio"], undefined)
+})
+
 test("mouse capture and relative sender timing are local detail rows", t => {
     const { data, root, rows } = overlayFixture(t)
     data.mouseCapture = "Raw input · 1.00×"

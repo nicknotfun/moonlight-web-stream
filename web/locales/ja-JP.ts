@@ -27,6 +27,7 @@ export const jaJP: Translations = {
         hideKeyboard: "キーボードを非表示",
         fullscreen: "全画面表示",
         stats: "統計",
+        restartAudio: "音声を再開",
         statsDetails: "統計の詳細",
         exit: "終了",
         mouseMode: "マウスモード",

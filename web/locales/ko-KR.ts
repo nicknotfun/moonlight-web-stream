@@ -27,6 +27,7 @@ export const koKR: Translations = {
         hideKeyboard: "키보드 숨기기",
         fullscreen: "전체 화면",
         stats: "통계",
+        restartAudio: "오디오 다시 시작",
         statsDetails: "통계 세부 정보",
         exit: "종료",
         mouseMode: "마우스 모드",

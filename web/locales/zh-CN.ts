@@ -27,6 +27,7 @@ export const zhCN: Translations = {
         hideKeyboard: "隐藏键盘",
         fullscreen: "全屏",
         stats: "统计",
+        restartAudio: "重新启动音频",
         statsDetails: "统计详情",
         exit: "退出",
         mouseMode: "鼠标模式",

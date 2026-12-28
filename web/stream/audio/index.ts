@@ -16,7 +16,7 @@ export interface AudioPlayer extends Component, Pipe {
     setup(setup: AudioPlayerSetup): void
     cleanup(): void
 
-    onUserInteraction(): void
+    onUserInteraction(restartAudio?: boolean): void
 
     mount(parent: HTMLElement): void
     unmount(parent: HTMLElement): void

@@ -27,6 +27,7 @@ export const ptBR: Translations = {
         hideKeyboard: "Ocultar Teclado",
         fullscreen: "Tela Cheia",
         stats: "Estatísticas",
+        restartAudio: "Reiniciar áudio",
         statsDetails: "Detalhes das estatísticas",
         exit: "Sair",
         mouseMode: "Modo do Mouse",

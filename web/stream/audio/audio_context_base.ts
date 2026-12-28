@@ -56,6 +56,10 @@ export abstract class AudioContextBasePipe implements NodeAudioPlayer {
     }
 
     onUserInteraction(): void {
+        const context = this.audioContext
+        if (context && context.state !== "running" && context.state !== "closed") {
+            void context.resume().catch(() => this.logger?.debug("Browser blocked audio resume"))
+        }
         if (this.base && "onUserInteraction" in this.base && typeof this.base.onUserInteraction == "function") {
             return this.base.onUserInteraction(...arguments)
         }
@@ -73,8 +77,10 @@ export abstract class AudioContextBasePipe implements NodeAudioPlayer {
         }
 
         if (this.base && "reportStats" in this.base && typeof this.base.reportStats == "function") {
-            // @ts-ignore
-            return await this.base.reportStats(...arguments)
+            await this.base.reportStats(statsObject)
+        }
+        if (this.audioContext && (this.audioContext.state !== "running" || !statsObject.playbackState)) {
+            statsObject.playbackState = this.audioContext.state === "running" ? "Playing" : this.audioContext.state
         }
     }
 

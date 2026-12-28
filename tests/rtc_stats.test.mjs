@@ -69,6 +69,36 @@ test("computes interval metrics from each media clock and the correct denominato
     assert.ok(Math.abs(out.jitterBufferDelayMs - 8) < 1e-8)
 })
 
+const audioFrame = {
+    type: "inbound-rtp", id: "audio", kind: "audio", ssrc: 6, codecId: "opus", timestamp: 1000,
+    totalAudioEnergy: 1, totalSamplesDuration: 4, totalSamplesReceived: 192000, concealedSamples: 0
+}
+
+test("audio RMS uses decoded time and distinguishes silence from concealment", () => {
+    const stats = new WebRTCStats()
+    assert.deepEqual(stats.sample(report(audioFrame)), {})
+    const next = { ...audioFrame, timestamp: 2000, totalSamplesDuration: 4.5, totalAudioEnergy: 1.125,
+        totalSamplesReceived: 216000, concealedSamples: 240 }
+    assert.deepEqual(stats.sample(report(next)), { audioRms: 0.5, audioConcealedPercent: 1 })
+    const silent = { ...next, timestamp: 2500, totalSamplesDuration: 5, totalSamplesReceived: 240000 }
+    assert.deepEqual(stats.sample(report(silent)), { audioRms: 0, audioConcealedPercent: 0 })
+    const lost = { ...silent, timestamp: 3000, totalSamplesDuration: 5.5,
+        totalSamplesReceived: 264000, concealedSamples: 24240 }
+    assert.deepEqual(stats.sample(report(lost)), { audioConcealedPercent: 100 })
+})
+
+test("missing, stale, reset or stalled audio counters do not imply silence", () => {
+    for (const change of [{ totalAudioEnergy: undefined }, { totalAudioEnergy: 0 },
+        { totalSamplesDuration: 4 }, { totalSamplesDuration: 1 }, { totalSamplesReceived: 192000 }, { totalSamplesReceived: 1 },
+        { totalAudioEnergy: Infinity }, { timestamp: 7500 }, { ssrc: 7 }, { codecId: "other" }]) {
+        const stats = new WebRTCStats()
+        stats.sample(report(audioFrame))
+        const next = { ...audioFrame, timestamp: 1500, totalSamplesDuration: 4.5,
+            totalSamplesReceived: 216000, ...change }
+        assert.equal(stats.sample(report(next)).audioRms, undefined)
+    }
+})
+
 test("a stalled stream or counter reset does not display stale or nonfinite timings", () => {
     const stats = new WebRTCStats()
     stats.sample(report(video))

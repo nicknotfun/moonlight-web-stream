@@ -69,6 +69,29 @@ function intervalMs(now: Inbound, before: Inbound): number | undefined {
     return elapsedMs
 }
 
+function addAudioInterval(out: Stats, now: Inbound, before: Inbound) {
+    const elapsed = intervalMs(now, before)
+    if (!elapsed) return
+    const bytes = delta(now.bytesReceived, before.bytesReceived)
+    if (bytes != null) add(out, "audioBitrateKbps", bytes * 8 / elapsed)
+
+    // A browser can generate replacement samples during a network outage.
+    // Don't label fully concealed intervals as decoded silence.
+    const samples = delta(now.totalSamplesReceived, before.totalSamplesReceived)
+    const concealed = delta(now.concealedSamples, before.concealedSamples)
+    if ((now.totalSamplesReceived != null && before.totalSamplesReceived != null && samples == null)
+        || (now.concealedSamples != null && before.concealedSamples != null && concealed == null)) return
+    if (samples && concealed != null && concealed <= samples) {
+        add(out, "audioConcealedPercent", 100 * concealed / samples)
+    }
+    if (samples === 0 || (concealed && (!samples || concealed >= samples))) return
+    if (bytes === 0 && samples == null) return
+
+    const energy = delta(now.totalAudioEnergy, before.totalAudioEnergy)
+    const duration = delta(now.totalSamplesDuration, before.totalSamplesDuration)
+    if (duration && energy != null) add(out, "audioRms", Math.sqrt(energy / duration))
+}
+
 function addVideoInterval(out: Stats, now: Inbound, before: Inbound) {
     const elapsedMs = intervalMs(now, before)
     if (!elapsedMs) return
@@ -131,11 +154,7 @@ export class WebRTCStats {
             }
         }
         addNetwork(out, report, video?.transportId)
-        if (audio && this.previousAudio) {
-            const elapsed = intervalMs(audio, this.previousAudio)
-            const bytes = delta(audio.bytesReceived, this.previousAudio.bytesReceived)
-            if (elapsed && bytes != null) add(out, "audioBitrateKbps", bytes * 8 / elapsed)
-        }
+        if (audio && this.previousAudio) addAudioInterval(out, audio, this.previousAudio)
         this.previousAudio = audio
         const before = this.previousVideo
         this.previousVideo = video

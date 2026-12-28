@@ -79,7 +79,14 @@ function detailRows(data: StreamStatsData, rtc: boolean) {
         ["Host RTT deviation", rttMs(t.hostToRelayRttVarianceMs)],
         ["Audio", number(t.audioBitrateKbps, " kbps", 0)]
     ]
+    if (typeof data.audio.playbackState === "string") details.push(["Playback", data.audio.playbackState])
     if (rtc) {
+        if (typeof t.audioRms === "number" && Number.isFinite(t.audioRms) && t.audioRms >= 0) {
+            details.push(["Decoded audio", t.audioRms === 0 ? "Silence" : number(20 * Math.log10(t.audioRms), " dBFS")])
+        }
+        if (typeof t.audioConcealedPercent === "number" && t.audioConcealedPercent > 0) {
+            details.push(["Audio concealed", number(t.audioConcealedPercent, "%")])
+        }
         details.push(
             ["Decoded / keyframes", count(t.framesDecoded) + " / " + count(t.keyFramesDecoded)],
             ["Freezes", count(t.freezeCount)],

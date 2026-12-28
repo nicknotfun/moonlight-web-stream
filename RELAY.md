@@ -19,6 +19,12 @@ At 1.00×, raw capture forwards browser movement counts directly. It bypasses cl
 - The browser remembers capture, gain, inversion and interval for this origin. Wheel changes apply to this session. **Reset** restores pointer defaults and the wheel setting from stream startup.
 - A new WebRTC burst can leave immediately. The interval targets 1, 2, 4 or 8 ms between subsequent relative motion reports. Try 2 ms on a stable path if the 4 ms setting feels slow. Lower values can cost more CPU and bandwidth. Browser timers can run late. Movement is submitted before a click, but separate unordered channels can arrive out of order.
 
+## Getting sound
+
+After the stream opens, click or tap the video or use the sidebar. If playback stalls, select **Restart audio** in the sidebar to reconnect the browser player to the current audio track. This leaves the game, video and microphone alone.
+
+In **Stats details**, **Playback** reports the state of the browser player. When the browser provides WebRTC energy counters, **Decoded audio** shows the interval RMS level in dBFS. Values closer to zero are louder. If it reports **Silence** while the game should be audible, check the host's game volume and Sunshine capture device. If the level moves and playback says **Playing**, check the client tab mute, system mixer and output device. **Audio concealed** shows the fraction of samples the browser synthesized to cover missing data. These readings stay in the browser.
+
 ## Reading the overlay
 
 Open the stream sidebar and select **Stats**. Choose **Stats details** for the rolling latency percentile, counters, audio timing and playback components. Click **Stats** again to turn sampling off. A dash means the measurement is unavailable or warming up. An actual zero stays visible.

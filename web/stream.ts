@@ -263,6 +263,13 @@ class ViewerApp implements Component {
         }
         this.startStream(settings)
 
+        // Activate playback before fullscreen or pointer lock can consume the
+        // gesture. Sidebar actions stop propagation and must not reach the host.
+        const startAudio = () => this.stream.getAudioPlayer()?.onUserInteraction()
+        for (const event of ["mousedown", "touchend", "keydown", "click"]) {
+            document.addEventListener(event, startAudio, { capture: true, passive: true })
+        }
+
         // Configure input
         this.addListeners(document)
         this.addListeners(document.getElementById("input") as HTMLDivElement)
@@ -363,6 +370,8 @@ class ViewerApp implements Component {
             this.cachedRect = null
             this.sidebar.pointer.enablePacing(this.stream.getInput().canPacePointer())
             this.sidebar.onCapabilitiesChange(data.capabilities)
+            // A click while the connection was opening can precede the player.
+            if (navigator.userActivation?.hasBeenActive) this.stream.getAudioPlayer()?.onUserInteraction()
 
             this.armFullscreenOnNextInteraction()
         } else if (data.type == "streamEnded") {
@@ -394,7 +403,6 @@ class ViewerApp implements Component {
         this.focusInput()
 
         this.stream.getVideoRenderer()?.onUserInteraction()
-        this.stream.getAudioPlayer()?.onUserInteraction()
 
         const micListener = this.stream.getMicrophoneListener()
         if (micListener && "onUserInteraction" in micListener && typeof micListener.onUserInteraction == "function") {
@@ -1153,6 +1161,11 @@ class ViewerSidebar implements Component, Sidebar, ScreenKeyboardListener {
             }
         })
         this.buttonDiv.appendChild(this.fullscreenButton)
+
+        const audio = document.createElement("button")
+        audio.innerText = I.stream.restartAudio
+        audio.addEventListener("click", () => this.app.getStream()?.getAudioPlayer()?.onUserInteraction(true))
+        this.div.appendChild(audio)
 
         // Stats
         const details = document.createElement("button")

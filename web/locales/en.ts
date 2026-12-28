@@ -25,6 +25,7 @@ export const en = {
         hideKeyboard: "Hide Keyboard",
         fullscreen: "Fullscreen",
         stats: "Stats",
+        restartAudio: "Restart audio",
         statsDetails: "Stats details",
         exit: "Exit",
         mouseMode: "Mouse Mode",
